@@ -1,7 +1,7 @@
 import rough from 'roughjs'
 import type { Options } from 'roughjs/bin/core'
 import { elementCenter, getElementBounds, mergeBounds, themeColor, isTransparent, clamp } from './math'
-import { arrowheadGeometry, drawElementShape, freedrawOutline, freedrawWidths } from './shape'
+import { arrowheadGeometry, deviceStrokeOutline, drawElementShape, freedrawOutline, freedrawWidths } from './shape'
 import { getFontDesc, layoutText } from './text'
 import type { BinaryFileData, PbElement, Theme } from './types'
 
@@ -305,6 +305,17 @@ export function buildSVG(input: ExportInput): string {
       }
       case 'freedraw': {
         if (el.points.length < 2) break
+        // Excalidraw 导入的笔画：与屏幕渲染共用同一份 perfect-freehand 轮廓
+        if (el.pressureMode === 'device') {
+          const outline = deviceStrokeOutline(el)
+          if (!outline || outline.length < 3) break
+          const path = svgElement('path')
+          path.setAttribute('d', `M${outline.map((p) => `${p[0]},${p[1]}`).join(' L')} Z`)
+          path.setAttribute('fill', themeColor(el.strokeColor, input.theme))
+          path.setAttribute('stroke', 'none')
+          g.appendChild(path)
+          break
+        }
         const widths = freedrawWidths(el)
         if (widths) {
           // 笔锋：每点宽度不同的闭合轮廓，与屏幕 / PNG 完全一致

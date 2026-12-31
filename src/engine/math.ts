@@ -275,6 +275,12 @@ export function intersectSegmentWithElement(el: PbElement, fromX: number, fromY:
 
 /* ---------------------------------- 颜色 ---------------------------------- */
 
+/** 主色：明暗各一套（与 styles.css 的 --accent 保持一致） */
+export const ACCENT_COLORS: Record<Theme, string> = {
+  light: '#6965db',
+  dark: '#a8a5ff',
+}
+
 const DARK_COLOR_MAP: Record<string, string> = {
   '#1e1e1e': '#e8e8e8',
   '#e03131': '#ff8787',

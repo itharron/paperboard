@@ -80,6 +80,7 @@ import { createBuiltinLibrary, parseLibraryFile, serializeLibrary, type LibraryI
 import { naturalTextWidth } from './text'
 import {
   DEFAULT_PREFS,
+  THEME_DEFAULT_BACKGROUND,
   loadPreferences,
   normalizePreferences,
   savePreferences,
@@ -125,6 +126,8 @@ export type UIRequestType =
   | 'snapshots'
   | 'prefs'
   | 'error'
+  /** 轻提示（toast），不是错误 */
+  | 'notice'
 
 export interface UIRequest {
   type: UIRequestType
@@ -140,6 +143,10 @@ export interface BoardSnapshot {
   theme: Theme
   pattern: BackgroundPattern
   density: number
+  /** 当前生效的画布底色 */
+  background: string
+  /** 底色是否来自导入文件自带的 viewBackgroundColor */
+  backgroundFromFile: boolean
   canUndo: boolean
   canRedo: boolean
   undoLabel: string
@@ -240,6 +247,10 @@ export class Board {
   private rafId = 0
   private lastFrameAt = 0
   private notifyScheduled = false
+  /** 文档画布底色（.excalidraw 的 appState.viewBackgroundColor）；null 表示用偏好里的主题底色 */
+  private docBackground: string | null = null
+  /** 选中框是否可见：只有选择工具主动点击/框选命中的选择才显示 */
+  private selectionRevealed = false
   private listeners = new Set<() => void>()
   private autosaveTimer: number | null = null
   private lastSavedAt: number | null = null
@@ -319,6 +330,8 @@ export class Board {
       theme: this.theme,
       pattern: this.prefs.pattern,
       density: this.prefs.gridDensity,
+      background: this.effectiveBackground(),
+      backgroundFromFile: this.backgroundFromFile,
       canUndo: this.history.canUndo,
       canRedo: this.history.canRedo,
       undoLabel: this.history.undoLabel,
@@ -350,9 +363,37 @@ export class Board {
       theme: this.theme,
       pattern: this.prefs.pattern,
       density: this.prefs.gridDensity,
-      background: themeColor('#ffffff', this.theme),
+      // 画布底色：文档自带（来自文件）优先，否则用当前主题的底色偏好
+      background: this.effectiveBackground(),
       reduceMotion: this.prefs.reduceMotion,
     }
+  }
+
+  /** 当前生效的画布底色 */
+  private effectiveBackground(): string {
+    if (this.docBackground) return themeColor(this.docBackground, this.theme)
+    return this.theme === 'dark' ? this.prefs.backgroundDark : this.prefs.backgroundLight
+  }
+
+  /** 底色是否来自文档（导入文件里带的 viewBackgroundColor） */
+  get backgroundFromFile() {
+    return !!this.docBackground
+  }
+
+  /** 设置当前主题下的画布底色（会覆盖文档自带底色） */
+  setCanvasBackground(color: string) {
+    this.docBackground = null
+    this.setPrefs(this.theme === 'dark' ? { backgroundDark: color } : { backgroundLight: color })
+  }
+
+  /** 丢弃文档自带底色，回到当前主题的默认底色 */
+  resetCanvasBackground() {
+    this.docBackground = null
+    this.setPrefs(
+      this.theme === 'dark'
+        ? { backgroundDark: THEME_DEFAULT_BACKGROUND.dark }
+        : { backgroundLight: THEME_DEFAULT_BACKGROUND.light },
+    )
   }
 
   requestStaticRender() {
@@ -416,9 +457,11 @@ export class Board {
   private buildOverlay(): Overlay {
     const overlay = this.overlay
     const selected = this.getSelected()
-    overlay.selectionFrame = selected.length ? getSelectionFrame(selected) : null
+    // 绘制中/刚创建完成不显示包围盒，只有选择工具主动点击或框选命中才显示
+    const frameVisible = this.selectionFrameVisible(selected)
+    overlay.selectionFrame = frameVisible ? getSelectionFrame(selected) : null
     overlay.showHandles =
-      !!selected.length && this.tool === 'selection' && !this.readOnly && !this.editingTextId
+      frameVisible && this.tool === 'selection' && !this.readOnly && !this.editingTextId
     overlay.editingTextId = this.editingTextId
     // 参考线三档：关闭 / 鼠标附近约 40px 短线段 / 完整贯穿线
     const guide = this.prefs.snap.guide
@@ -580,6 +623,15 @@ export class Board {
     return this.scene.getManyOrdered(this.selection)
   }
 
+  /**
+   * 选中包围盒是否可见：
+   * 偏好「显示选中框」关闭时一律不画；绘制中/刚创建完成的选中状态也不算，
+   * 只有选择工具点击或框选命中后才置为可见。
+   */
+  private selectionFrameVisible(selected: PbElement[] = this.getSelected()): boolean {
+    return this.prefs.showSelectionBox && this.selectionRevealed && selected.length > 0
+  }
+
   private styleOfElement(el: PbElement): ElementStyle {
     return {
       strokeColor: el.strokeColor,
@@ -613,6 +665,7 @@ export class Board {
 
   selectAll() {
     this.setSelection(this.scene.elements.filter((el) => !el.type || true).map((el) => el.id))
+    this.selectionRevealed = true
   }
 
   private expandGroupIds(elementId: string): string[] {
@@ -1157,6 +1210,8 @@ export class Board {
     this.style = { ...this.style, ...patch }
     const selected = this.getSelected().filter((el) => !el.locked)
     if (!selected.length || this.readOnly) {
+      // 未选中元素时，属性面板编辑的就是「新元素默认样式」——全项目唯一入口
+      if (!this.readOnly && !selected.length) this.persistDefaultStyle()
       this.notify()
       return
     }
@@ -1189,6 +1244,27 @@ export class Board {
       },
       coalesceKey,
     )
+  }
+
+  /** 把当前「新元素默认样式」写回偏好（持久化，下次打开仍生效） */
+  private persistDefaultStyle() {
+    const s = this.style
+    this.prefs = normalizePreferences({
+      ...this.prefs,
+      defaultStyle: {
+        strokeColor: s.strokeColor,
+        backgroundColor: s.backgroundColor,
+        fillStyle: s.fillStyle,
+        strokeWidth: s.strokeWidth,
+        strokeStyle: s.strokeStyle,
+        roughness: s.roughness,
+        fontSize: s.fontSize,
+        fontFamily: s.fontFamily,
+        startArrowhead: s.startArrowhead ?? 'none',
+        endArrowhead: s.endArrowhead ?? 'none',
+      },
+    })
+    savePreferences(this.prefs)
   }
 
   /* ------------------------------- 文本编辑 -------------------------------- */
@@ -1371,6 +1447,7 @@ export class Board {
       const center = this.viewportCenterScene()
       const el = newImageElement(fileId, center[0] - w / 2, center[1] - h / 2, w, h)
       this.change('插入图片', [el.id], () => this.scene.add(el))
+      this.selectionRevealed = false
       this.setSelection([el.id])
       this.renderer.clearCache()
       this.requestStaticRender()
@@ -1511,7 +1588,7 @@ export class Board {
     const selected = this.getSelected()
     const threshold = HIT_TOLERANCE_PX / this.viewport.zoom
 
-    if (selected.length && !this.readOnly) {
+    if (selected.length && !this.readOnly && this.selectionFrameVisible(selected)) {
       const frame = getSelectionFrame(selected)
       if (frame) {
         const handle = hitTestHandle(frame, sx, sy, this.viewport)
@@ -1546,6 +1623,8 @@ export class Board {
 
     const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, { threshold })
     if (hit) {
+      // 选择工具主动点击命中：此时才显示包围盒与手柄
+      this.selectionRevealed = true
       const targetIds = this.expandGroupIds(hit.id)
       if (e.shiftKey) {
         const allSelected = targetIds.every((id) => this.selection.has(id))
@@ -1563,6 +1642,8 @@ export class Board {
     }
 
     if (!e.shiftKey) this.clearSelection()
+    // 框选也是主动选择：拖拽期间就显示命中元素的包围盒
+    this.selectionRevealed = true
     this.interaction = {
       kind: 'marquee',
       start: [sceneX, sceneY],
@@ -1629,6 +1710,7 @@ export class Board {
         ? newFrameElement(style, sceneX, sceneY, 0, 0)
         : newElement(type as 'rectangle' | 'ellipse' | 'diamond', style, sceneX, sceneY, 0, 0)
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style }
+    this.selectionRevealed = false
     this.animatedIds = new Set([el.id])
     this.beginIx('新增图形', [el.id])
     this.scene.add(el)
@@ -1640,6 +1722,7 @@ export class Board {
     const style = { ...this.style }
     const el = newLinearElement(this.tool === 'arrow' ? 'arrow' : 'line', style, [sceneX, sceneY])
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style }
+    this.selectionRevealed = false
     this.animatedIds = new Set([el.id])
     this.beginIx('新增线性元素', [el.id])
     this.scene.add(el)
@@ -1655,6 +1738,7 @@ export class Board {
     el.simulatePressure = real == null
     this.penState = { lastT: performance.now(), lastSpeed: 0, lastP: startP, lastAngle: NaN }
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style: { ...this.style } }
+    this.selectionRevealed = false
     this.animatedIds = new Set([el.id])
     this.beginIx('自由绘制', [el.id])
     this.scene.add(el)
@@ -1667,6 +1751,7 @@ export class Board {
     const el = newTextElement('', style, sceneX, sceneY)
     this.scene.add(el)
     this.setTool('selection')
+    this.selectionRevealed = false
     this.setSelection([el.id])
     this.textEditBefore = null
     this.startTextEditing(el.id, true)
@@ -1711,7 +1796,7 @@ export class Board {
         }
         // 控制点光标
         const selected = this.getSelected()
-        if (selected.length) {
+        if (this.selectionFrameVisible(selected)) {
           const frame = getSelectionFrame(selected)
           if (frame) {
             const handle = hitTestHandle(frame, sx, sy, this.viewport)
@@ -2694,7 +2779,10 @@ export class Board {
 
   private buildAppState(): AppStateDoc {
     return {
-      viewBackgroundColor: '#ffffff',
+      // 文档自带底色优先；否则把当前主题底色写进文件，保证别人打开时观感一致
+      viewBackgroundColor:
+        this.docBackground ??
+        (this.theme === 'dark' ? this.prefs.backgroundDark : this.prefs.backgroundLight),
       gridSize: 20,
       scrollX: this.viewport.scrollX,
       scrollY: this.viewport.scrollY,
@@ -2716,6 +2804,8 @@ export class Board {
     this.history.clear()
     this.selection.clear()
     this.viewport = { scrollX: 0, scrollY: 0, zoom: 1 }
+    this.docBackground = null
+    this.selectionRevealed = false
     this.animatedIds.clear()
     this.afterChange()
   }
@@ -2724,6 +2814,7 @@ export class Board {
     this.closeTextEditor()
     this.scene.replaceAll(parsed.elements, parsed.files)
     this.selection.clear()
+    this.selectionRevealed = false
     this.animatedIds.clear()
     this.history.clear()
     this.renderer.clearCache()
@@ -2738,12 +2829,40 @@ export class Board {
       this.zoomToFit()
     }
     if (app.theme === 'dark' || app.theme === 'light') this.theme = app.theme
+    // 文件自带底色原样保留（例如高数 A 的米黄 #fffce8），与主题默认色相同时也视为跟随主题
+    const fileBg = typeof app.viewBackgroundColor === 'string' ? app.viewBackgroundColor : ''
+    const themeDefaults = Object.values(THEME_DEFAULT_BACKGROUND).map((c) => c.toLowerCase())
+    this.docBackground = fileBg && !themeDefaults.includes(fileBg.toLowerCase()) ? fileBg : null
     if (app.gridPattern) this.prefs = normalizePreferences({ ...this.prefs, pattern: app.gridPattern })
     if (typeof app.gridDensity === 'number') {
       this.prefs = normalizePreferences({ ...this.prefs, gridDensity: app.gridDensity })
     }
+    // Excalidraw 原生网格：gridSize 是格距，gridStep 是「每隔几格加粗」
+    if (!app.gridPattern && typeof app.gridModeEnabled === 'boolean') {
+      const size = Number(app.gridSize)
+      const bold = Number(app.gridStep)
+      this.prefs = normalizePreferences({
+        ...this.prefs,
+        pattern: app.gridModeEnabled ? (Number.isFinite(bold) && bold > 1 ? 'grid-bold' : 'grid-fine') : 'none',
+        gridDensity: Number.isFinite(size) && size > 0 ? size : this.prefs.gridDensity,
+      })
+    }
     savePreferences(this.prefs)
     this.afterChange()
+    if (parsed.warnings?.length) {
+      this.onRequestUI?.({ type: 'notice', message: parsed.warnings.join('；') })
+    }
+  }
+
+  /** 直接接收外部 JSON（拖拽 .excalidraw 文件落进画布时用） */
+  loadDocumentJSON(raw: unknown, options: { resetViewport?: boolean } = { resetViewport: true }) {
+    const parsed = parseDocument(raw)
+    if (!parsed.elements.length) {
+      this.onRequestUI?.({ type: 'error', message: '这个文件里没有可显示的元素' })
+      return
+    }
+    this.loadDocument(parsed, options)
+    void this.flushAutosave()
   }
 
   async loadFromStorage(): Promise<boolean> {

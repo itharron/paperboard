@@ -327,6 +327,21 @@ select {
   border-radius: 3px;
 }
 
+.style-panel-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.style-panel-title .tag {
+  font-weight: 400;
+  color: var(--accent);
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -867,6 +882,20 @@ select {
   line-height: 1.5;
   color: var(--text-dim);
   opacity: 0.85;
+}
+
+.bg-swatch {
+  width: 26px;
+  height: 26px;
+}
+
+.pref-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
 }
 
 .pref-row {

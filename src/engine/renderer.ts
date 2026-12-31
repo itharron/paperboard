@@ -1,4 +1,4 @@
-﻿import { elementCenter, sceneToScreen, themeColor, clamp } from './math'
+﻿import { ACCENT_COLORS, elementCenter, sceneToScreen, themeColor, clamp } from './math'
 import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
 import type { SelectionFrame } from './handles'
 import { drawElementShape } from './shape'
@@ -476,7 +476,7 @@ export class Renderer {
   }
 
   private drawOverlay(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig, overlay: Overlay) {
-    const accent = themeColor('#6965db', config.theme)
+    const accent = ACCENT_COLORS[config.theme]
 
     // 吸附参考线
     if (overlay.snapLines.length) {

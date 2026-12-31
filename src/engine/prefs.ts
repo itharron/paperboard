@@ -2,7 +2,15 @@
  * 用户偏好：全部持久化到 localStorage，改动即时生效。
  * 只放「跨会话」的界面/输入习惯，不含场景数据。
  */
-import type { ArrowheadStyle, BackgroundPattern, FillStyle, GuideMode, StrokeStyle, ThemePref } from './types'
+import type {
+  ArrowheadStyle,
+  BackgroundPattern,
+  FillStyle,
+  GuideMode,
+  StrokeStyle,
+  Theme,
+  ThemePref,
+} from './types'
 
 export const PREF_KEY = 'paperboard:prefs:v1'
 /** 旧版本只存过主题，迁移时读它 */
@@ -41,6 +49,12 @@ export interface Preferences {
   pattern: BackgroundPattern
   /** 背景图案密度（场景单位，4–200） */
   gridDensity: number
+  /** 浅色主题下的画布底色 */
+  backgroundLight: string
+  /** 深色主题下的画布底色 */
+  backgroundDark: string
+  /** 是否绘制选中包围盒与缩放手柄（关闭后一律不画） */
+  showSelectionBox: boolean
   snap: SnapPreferences
   /** 笔锋强度 0–100 */
   penStrength: number
@@ -63,10 +77,35 @@ export const GRID_DENSITY_PRESETS = [10, 16, 20, 32]
 export const GRID_DENSITY_MIN = 4
 export const GRID_DENSITY_MAX = 200
 
+/** 主题自带底色（「恢复主题默认」回到这里） */
+export const THEME_DEFAULT_BACKGROUND: Record<Theme, string> = {
+  light: '#ffffff',
+  dark: '#121212',
+}
+
+/** 画布底色预设：明暗各一套，随主题切换只影响对应主题下的底色 */
+export const CANVAS_BACKGROUND_PRESETS: Record<Theme, { label: string; color: string }[]> = {
+  light: [
+    { label: '纯白', color: '#ffffff' },
+    { label: '米白', color: '#faf8f0' },
+    { label: '浅灰', color: '#f1f3f5' },
+    { label: '浅蓝', color: '#eaf2fb' },
+    { label: '护眼绿', color: '#eaf5ea' },
+  ],
+  dark: [
+    { label: '深灰', color: '#1e1e1e' },
+    { label: '深蓝', color: '#121a2b' },
+    { label: '纯黑', color: '#000000' },
+  ],
+}
+
 export const DEFAULT_PREFS: Preferences = {
   theme: 'light',
   pattern: 'dots',
   gridDensity: 20,
+  backgroundLight: THEME_DEFAULT_BACKGROUND.light,
+  backgroundDark: THEME_DEFAULT_BACKGROUND.dark,
+  showSelectionBox: true,
   snap: {
     enabled: true,
     objectSnap: true,
@@ -105,6 +144,9 @@ const clampNum = (v: unknown, min: number, max: number, fallback: number) => {
 
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
   allowed.includes(v as T) ? (v as T) : fallback
+
+const isHexColor = (v: unknown): v is string =>
+  typeof v === 'string' && /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(v.trim())
 
 export const PATTERN_LIST: { value: BackgroundPattern; label: string }[] = [
   { value: 'none', label: '无' },
@@ -146,6 +188,10 @@ export function normalizePreferences(raw: unknown): Preferences {
       base.pattern,
     ),
     gridDensity: Math.round(clampNum(obj.gridDensity, GRID_DENSITY_MIN, GRID_DENSITY_MAX, base.gridDensity)),
+    backgroundLight: isHexColor(obj.backgroundLight) ? obj.backgroundLight : base.backgroundLight,
+    backgroundDark: isHexColor(obj.backgroundDark) ? obj.backgroundDark : base.backgroundDark,
+    showSelectionBox:
+      typeof obj.showSelectionBox === 'boolean' ? obj.showSelectionBox : base.showSelectionBox,
     snap: {
       enabled: typeof snap.enabled === 'boolean' ? snap.enabled : base.snap.enabled,
       objectSnap: typeof snap.objectSnap === 'boolean' ? snap.objectSnap : base.snap.objectSnap,

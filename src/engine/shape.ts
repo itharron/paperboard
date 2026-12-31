@@ -1,6 +1,7 @@
 import rough from 'roughjs'
 import type { RoughCanvas } from 'roughjs/bin/canvas'
 import type { Options } from 'roughjs/bin/core'
+import { getStroke } from 'perfect-freehand'
 import { clamp, isTransparent, themeColor } from './math'
 import { getFontDesc, layoutText } from './text'
 import type { PbElement, Point, Theme } from './types'
@@ -88,6 +89,40 @@ export function freedrawWidths(el: PbElement): number[] | null {
   const p = el.pressures
   if (!p || p.length !== el.points.length || p.length < 2) return null
   return p.map((v) => clamp(Number(v) || 1, 0.05, 4))
+}
+
+/**
+ * Excalidraw 的自由笔参数（与其 getFreeDrawSvgPath 完全一致）：
+ * size = strokeWidth × 4.25，thinning 0.6，smoothing/streamline 0.5，easing = easeOutSine。
+ * 导入文件里存的是设备压感（0–1），必须按这套参数才能画出与原文一致的笔宽。
+ */
+const EX_FREEDRAW_SIZE_FACTOR = 4.25
+const EX_FREEDRAW_THINNING = 0.6
+
+const deviceOutlineCache = new WeakMap<PbElement, { key: string; outline: Point[] }>()
+
+/** 用 perfect-freehand 还原 Excalidraw 自由笔轮廓（闭合多边形，供屏幕 / PNG / SVG 共用） */
+export function deviceStrokeOutline(el: PbElement): Point[] | null {
+  if (el.points.length < 2) return null
+  const key = `${el.versionNonce}|${el.points.length}|${el.strokeWidth}|${el.simulatePressure ? 1 : 0}`
+  const cached = deviceOutlineCache.get(el)
+  if (cached && cached.key === key) return cached.outline
+  const pressures = el.pressures
+  const usePressure = !el.simulatePressure && !!pressures && pressures.length === el.points.length
+  const input: number[][] = usePressure
+    ? el.points.map(([x, y], i) => [x, y, pressures![i]])
+    : el.points.map(([x, y]) => [x, y])
+  const outline = getStroke(input, {
+    simulatePressure: !usePressure,
+    size: el.strokeWidth * EX_FREEDRAW_SIZE_FACTOR,
+    thinning: EX_FREEDRAW_THINNING,
+    smoothing: 0.5,
+    streamline: 0.5,
+    easing: (t) => Math.sin((t * Math.PI) / 2),
+    last: false,
+  }) as Point[]
+  deviceOutlineCache.set(el, { key, outline })
+  return outline
 }
 
 /** 按每点笔宽生成闭合轮廓多边形（左岸正向 + 右岸反向） */
@@ -265,6 +300,18 @@ export function drawElementShape(info: DrawInfo, el: PbElement) {
     case 'freedraw': {
       const pts = el.points
       if (pts.length < 2) break
+      // Excalidraw 导入的笔画：按设备压感 + perfect-freehand 还原原始笔宽
+      if (el.pressureMode === 'device') {
+        const outline = deviceStrokeOutline(el)
+        if (!outline || outline.length < 3) break
+        ctx.fillStyle = themeColor(el.strokeColor, info.theme)
+        ctx.beginPath()
+        ctx.moveTo(outline[0][0], outline[0][1])
+        for (let i = 1; i < outline.length; i++) ctx.lineTo(outline[i][0], outline[i][1])
+        ctx.closePath()
+        ctx.fill()
+        break
+      }
       const widths = freedrawWidths(el)
       ctx.strokeStyle = themeColor(el.strokeColor, info.theme)
       ctx.lineWidth = el.strokeWidth

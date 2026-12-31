@@ -83,6 +83,12 @@ const roughnessLevels = [
 
 <template>
   <div class="style-panel panel">
+    <!-- 未选中元素时，这个面板就是「新元素默认样式」的唯一入口 -->
+    <div class="style-panel-title">
+      <span>{{ hasSelection ? '已选中元素' : '新元素默认样式' }}</span>
+      <span v-if="hasSelection" class="tag">{{ snap?.selectedCount }} 项</span>
+    </div>
+
     <!-- 描边色 -->
     <div class="field">
       <div class="field-label">描边</div>

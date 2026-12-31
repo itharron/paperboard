@@ -137,7 +137,7 @@ function onDrop(e: DragEvent) {
       void file.text().then((text) => {
         try {
           const parsed = JSON.parse(text)
-          board.loadDocument(parsed, { resetViewport: true })
+          board.loadDocumentJSON(parsed)
           showToast('已打开画布文件')
         } catch {
           showToast('文件解析失败', true)
@@ -154,6 +154,10 @@ onMounted(async () => {
   board.onRequestUI = (req) => {
     if (req.type === 'error') {
       showToast(req.message ?? '出错了', true)
+      return
+    }
+    if (req.type === 'notice') {
+      showToast(req.message ?? '')
       return
     }
     if (req.type === 'commandPalette') dialog.value = 'command'

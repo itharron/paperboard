@@ -93,6 +93,13 @@ export interface PbElement {
   pressures?: number[]
   /** 笔宽是否由「速度 + 方向」模拟（鼠标等无压感设备） */
   simulatePressure?: boolean
+  /**
+   * 笔压含义：
+   * - 'weight'（默认，本项目自绘）：pressures 是与 strokeWidth 相乘的宽度系数（约 0.35–1.5）
+   * - 'device'（Excalidraw 导入）：pressures 是设备压感 0–1，宽度按 Excalidraw 的
+   *   perfect-freehand 参数（size = strokeWidth × 4.25、thinning = 0.6）还原
+   */
+  pressureMode?: 'weight' | 'device'
   startArrowhead?: ArrowheadStyle | null
   endArrowhead?: ArrowheadStyle | null
 
@@ -105,6 +112,8 @@ export interface PbElement {
   name?: string
   /** 文本原始内容（编辑中保留换行） */
   originalText?: string
+  /** Excalidraw 的分数索引（字符串按字典序即图层顺序），导入后原样保留 */
+  index?: string
 }
 
 /** 当前绘制样式（新建元素时套用） */
@@ -149,6 +158,9 @@ export interface AppStateDoc {
   /** 背景图案与密度（便于分享/文件还原外观） */
   gridPattern?: BackgroundPattern
   gridDensity?: number
+  /** Excalidraw 原生的网格开关与步长（导入时用来还原网格） */
+  gridModeEnabled?: boolean
+  gridStep?: number
 }
 
 export interface SceneDocument {

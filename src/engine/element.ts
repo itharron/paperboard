@@ -206,12 +206,46 @@ export function duplicateElement(el: PbElement, offsetX = 0, offsetY = 0): PbEle
   return copy
 }
 
+/** 本项目支持的元素类型 */
+export const KNOWN_TYPES: ReadonlySet<string> = new Set([
+  'rectangle',
+  'ellipse',
+  'diamond',
+  'arrow',
+  'line',
+  'freedraw',
+  'text',
+  'image',
+  'frame',
+])
+
+/**
+ * 外部（Excalidraw）元素类型的降级映射：不支持的类型不丢弃，转成可编辑的近似图形。
+ * - embeddable / iframe：保留尺寸与链接，画成矩形占位（链接仍可点开）
+ * - magicframe：新版 Excalidraw 的「魔法画板」，等同 frame
+ */
+export const FOREIGN_TYPE_MAP: Record<string, ElementType> = {
+  embeddable: 'rectangle',
+  iframe: 'rectangle',
+  magicframe: 'frame',
+}
+
+/** Excalidraw 里只用于交互、不属于画布内容的类型（可直接跳过，不算丢失内容） */
+export const UI_ONLY_TYPES: ReadonlySet<string> = new Set(['selection'])
+
+/** 把外部类型解析成本项目类型（未知类型统一降级为矩形） */
+export function resolveElementType(raw: unknown): ElementType {
+  const t = typeof raw === 'string' ? raw : ''
+  if (KNOWN_TYPES.has(t)) return t as ElementType
+  return FOREIGN_TYPE_MAP[t] ?? 'rectangle'
+}
+
 /** 把缺失字段补齐（兼容外部 .excalidraw 文件） */
 export function normalizeElement(raw: Partial<PbElement>): PbElement {
   const style = { ...DEFAULT_STYLE }
   const el: PbElement = {
     id: raw.id || nanoid(),
-    type: (raw.type as ElementType) || 'rectangle',
+    type: resolveElementType(raw.type),
     x: Number(raw.x) || 0,
     y: Number(raw.y) || 0,
     width: Number(raw.width) || 0,
@@ -239,8 +273,15 @@ export function normalizeElement(raw: Partial<PbElement>): PbElement {
     textAlign: raw.textAlign ?? style.textAlign,
     points: Array.isArray(raw.points) ? (raw.points as Point[]) : [],
     roundness: raw.roundness ?? null,
-    pressures: Array.isArray(raw.pressures) ? raw.pressures.map((p) => Number(p) || 1) : undefined,
+    // 0 也是合法笔压（抬笔处），不能退化成 1
+    pressures: Array.isArray(raw.pressures)
+      ? raw.pressures.map((p) => {
+          const n = Number(p)
+          return Number.isFinite(n) ? n : 1
+        })
+      : undefined,
     simulatePressure: !!raw.simulatePressure,
+    pressureMode: raw.pressureMode === 'device' ? 'device' : undefined,
     startArrowhead: raw.startArrowhead ?? null,
     endArrowhead: raw.endArrowhead ?? null,
     frameId: raw.frameId ?? null,
@@ -249,6 +290,7 @@ export function normalizeElement(raw: Partial<PbElement>): PbElement {
     link: raw.link ?? null,
     name: raw.name,
     originalText: raw.originalText,
+    index: typeof raw.index === 'string' ? raw.index : undefined,
   }
   if (el.type === 'text' && el.text && el.width === 0) {
     applyTextLayout(el, null)

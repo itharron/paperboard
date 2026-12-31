@@ -3,7 +3,7 @@ import { computed, inject } from 'vue'
 import Modal from './Modal.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
 import {
-  ARROWHEAD_LIST,
+  CANVAS_BACKGROUND_PRESETS,
   GRID_DENSITY_MAX,
   GRID_DENSITY_MIN,
   GRID_DENSITY_PRESETS,
@@ -12,27 +12,18 @@ import {
   type Preferences,
 } from '../engine/prefs'
 import { SHORTCUT_GROUPS } from './actions'
-import type { ArrowheadStyle, BackgroundPattern, FillStyle, GuideMode, StrokeStyle, ThemePref } from '../engine/types'
+import type { BackgroundPattern, GuideMode, ThemePref } from '../engine/types'
 
 const emit = defineEmits<{ close: [] }>()
 const boardRef = inject(BOARD_KEY)!
 const snap = inject(SNAP_KEY)!
 
 const prefs = computed<Preferences>(() => snap.value!.prefs)
-const ds = computed(() => prefs.value.defaultStyle)
+const themeKey = computed(() => (snap.value?.theme === 'dark' ? 'dark' : 'light'))
+const bgPresets = computed(() => CANVAS_BACKGROUND_PRESETS[themeKey.value])
+const bgCurrent = computed(() => (themeKey.value === 'dark' ? prefs.value.backgroundDark : prefs.value.backgroundLight))
+const bgFromFile = computed(() => snap.value?.backgroundFromFile ?? false)
 
-const STROKE_COLORS = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00']
-const BACKGROUND_COLORS = ['transparent', '#ffc9c9', '#b2f2bb', '#a5d8ff', '#ffec99']
-const FILL_STYLES: { value: FillStyle; label: string }[] = [
-  { value: 'solid', label: '实心' },
-  { value: 'hachure', label: '斜线' },
-  { value: 'cross-hatch', label: '交叉' },
-]
-const STROKE_STYLES: { value: StrokeStyle; label: string }[] = [
-  { value: 'solid', label: '实线' },
-  { value: 'dashed', label: '虚线' },
-  { value: 'dotted', label: '点线' },
-]
 const THEMES: { value: ThemePref; label: string }[] = [
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
@@ -47,10 +38,6 @@ function updateSnap(patch: Record<string, unknown>) {
   boardRef.value?.setPrefs({ snap: { ...prefs.value.snap, ...patch } } as never)
 }
 
-function updateStyle(patch: Record<string, unknown>) {
-  boardRef.value?.setPrefs({ defaultStyle: { ...ds.value, ...patch } } as never)
-}
-
 function setDensity(value: number) {
   const v = Math.round(Number(value))
   if (!Number.isFinite(v)) return
@@ -59,6 +46,10 @@ function setDensity(value: number) {
 
 function setTheme(theme: ThemePref) {
   boardRef.value?.setThemePreference(theme)
+}
+
+function setBackground(color: string) {
+  boardRef.value?.setCanvasBackground(color)
 }
 
 function resetAll() {
@@ -75,6 +66,33 @@ function resetAll() {
         <button v-for="t in THEMES" :key="t.value" :class="{ 'is-active': prefs.theme === t.value }" @click="setTheme(t.value)">
           {{ t.label }}
         </button>
+      </div>
+    </div>
+
+    <div class="field">
+      <div class="field-label">
+        <span>画布底色</span>
+        <span v-if="bgFromFile" class="pref-tag">来自文件底色</span>
+      </div>
+      <div class="swatches">
+        <button
+          v-for="p in bgPresets"
+          :key="p.color"
+          class="swatch bg-swatch"
+          :class="{ 'is-active': !bgFromFile && bgCurrent === p.color }"
+          :style="{ background: p.color }"
+          :title="`${p.label} ${p.color}`"
+          @click="setBackground(p.color)"
+        ></button>
+      </div>
+      <div class="pref-row" style="margin-top: 6px">
+        <span class="pref-hint" style="margin: 0">当前 {{ snap?.background }}</span>
+        <button v-if="bgFromFile" class="btn small ghost" @click="boardRef?.resetCanvasBackground()">
+          恢复主题默认
+        </button>
+      </div>
+      <div class="pref-hint">
+        浅色与深色各记一套底色，切换主题时分别生效；新建画布默认跟随主题（{{ themeKey === 'dark' ? '深灰' : '纯白' }}）。
       </div>
     </div>
 
@@ -133,6 +151,14 @@ function resetAll() {
           @change="update({ showStats: ($event.target as HTMLInputElement).checked })"
         />
         显示缩放比与元素数
+      </label>
+      <label class="checkbox">
+        <input
+          type="checkbox"
+          :checked="prefs.showSelectionBox"
+          @change="update({ showSelectionBox: ($event.target as HTMLInputElement).checked })"
+        />
+        显示选中框（关闭后不画包围盒与缩放手柄）
       </label>
     </div>
 
@@ -227,111 +253,9 @@ function resetAll() {
       粘滞工具（画完不弹回选择，可连续画同类图形）
     </label>
 
-    <!-- 默认样式 -->
-    <div class="pref-divider">默认样式（新建元素）</div>
-    <div class="field">
-      <div class="field-label">描边色</div>
-      <div class="swatches">
-        <button
-          v-for="color in STROKE_COLORS"
-          :key="color"
-          class="swatch"
-          :class="{ 'is-active': ds.strokeColor === color }"
-          :style="{ background: color }"
-          @click="updateStyle({ strokeColor: color })"
-        ></button>
-        <label class="swatch-custom" title="自定义描边色">
-          <span class="swatch" :style="{ background: ds.strokeColor, border: 'none', width: '14px', height: '14px' }"></span>
-          <input
-            type="color"
-            :value="ds.strokeColor"
-            @input="updateStyle({ strokeColor: ($event.target as HTMLInputElement).value })"
-          />
-        </label>
-      </div>
-    </div>
-    <div class="field">
-      <div class="field-label">填充色 / 填充样式</div>
-      <div class="swatches">
-        <button
-          v-for="color in BACKGROUND_COLORS"
-          :key="color"
-          class="swatch"
-          :class="{ 'is-active': ds.backgroundColor === color, 'swatch-transparent': color === 'transparent' }"
-          :style="color === 'transparent' ? {} : { background: color }"
-          @click="updateStyle({ backgroundColor: color })"
-        ></button>
-      </div>
-      <div class="seg" style="margin-top: 6px">
-        <button
-          v-for="f in FILL_STYLES"
-          :key="f.value"
-          :class="{ 'is-active': ds.fillStyle === f.value }"
-          @click="updateStyle({ fillStyle: f.value })"
-        >
-          {{ f.label }}
-        </button>
-      </div>
-    </div>
-    <div class="field">
-      <div class="field-label">描边宽度 / 描边风格</div>
-      <div class="seg">
-        <button v-for="w in [1, 2, 4]" :key="w" :class="{ 'is-active': ds.strokeWidth === w }" @click="updateStyle({ strokeWidth: w })">
-          {{ w }}px
-        </button>
-      </div>
-      <div class="seg" style="margin-top: 6px">
-        <button
-          v-for="s in STROKE_STYLES"
-          :key="s.value"
-          :class="{ 'is-active': ds.strokeStyle === s.value }"
-          @click="updateStyle({ strokeStyle: s.value as StrokeStyle })"
-        >
-          {{ s.label }}
-        </button>
-      </div>
-    </div>
-    <div class="field">
-      <div class="field-label">粗糙度 / 字号</div>
-      <div class="seg">
-        <button v-for="r in [0, 1, 2]" :key="r" :class="{ 'is-active': ds.roughness === r }" @click="updateStyle({ roughness: r })">
-          {{ ['顺滑', '手绘', '涂鸦'][r] }}
-        </button>
-      </div>
-      <div class="seg" style="margin-top: 6px">
-        <button v-for="s in [16, 20, 28, 40]" :key="s" :class="{ 'is-active': ds.fontSize === s }" @click="updateStyle({ fontSize: s })">
-          {{ s }}
-        </button>
-      </div>
-    </div>
-    <div class="field">
-      <div class="field-label">字体</div>
-      <div class="seg">
-        <button :class="{ 'is-active': ds.fontFamily === 1 }" @click="updateStyle({ fontFamily: 1 })">手写</button>
-        <button :class="{ 'is-active': ds.fontFamily === 2 }" @click="updateStyle({ fontFamily: 2 })">无衬线</button>
-        <button :class="{ 'is-active': ds.fontFamily === 3 }" @click="updateStyle({ fontFamily: 3 })">等宽</button>
-      </div>
-    </div>
-    <div class="field">
-      <div class="field-label">箭头样式（起点 / 终点）</div>
-      <div class="pref-row">
-        <select
-          class="text-input"
-          style="height: 28px"
-          :value="ds.startArrowhead"
-          @change="updateStyle({ startArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle })"
-        >
-          <option v-for="a in ARROWHEAD_LIST" :key="a.value" :value="a.value">起点：{{ a.label }}</option>
-        </select>
-        <select
-          class="text-input"
-          style="height: 28px"
-          :value="ds.endArrowhead"
-          @change="updateStyle({ endArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle })"
-        >
-          <option v-for="a in ARROWHEAD_LIST" :key="a.value" :value="a.value">终点：{{ a.label }}</option>
-        </select>
-      </div>
+    <!-- 新元素默认样式已统一到属性面板（未选中元素时编辑），这里不再重复 -->
+    <div class="pref-hint" style="margin-top: 10px">
+      新元素的描边、填充、字号等默认样式，请直接在右侧属性面板（未选中任何元素时）调整；偏好设置里不再重复提供。
     </div>
 
     <!-- 历史与存储 -->
