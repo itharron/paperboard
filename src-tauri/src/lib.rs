@@ -88,6 +88,17 @@ pub fn run() {
             .build(),
         )?;
       }
+      // 运行时显式设置窗口图标：任务栏/Alt+Tab 用窗口图标，
+      // 这样即便系统还缓存着旧的 exe 图标，窗口也会立刻显示新图标。
+      #[cfg(desktop)]
+      {
+        use tauri::Manager;
+        if let Some(win) = app.get_webview_window("main") {
+          if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")) {
+            let _ = win.set_icon(icon);
+          }
+        }
+      }
       Ok(())
     })
     .run(tauri::generate_context!())

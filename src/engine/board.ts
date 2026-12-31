@@ -81,6 +81,7 @@ import { naturalTextWidth } from './text'
 import {
   DEFAULT_PREFS,
   THEME_DEFAULT_BACKGROUND,
+  harmonizeCanvasBackground,
   loadPreferences,
   normalizePreferences,
   savePreferences,
@@ -149,6 +150,8 @@ export interface BoardSnapshot {
   background: string
   /** 底色是否来自导入文件自带的 viewBackgroundColor */
   backgroundFromFile: boolean
+  /** 底色是否被当前主题调和过（深色压暗 / 浅色提亮） */
+  backgroundAdjusted: boolean
   canUndo: boolean
   canRedo: boolean
   undoLabel: string
@@ -200,6 +203,24 @@ type Interaction =
 
 const MIN_ZOOM = 0.1
 const MAX_ZOOM = 30
+/** 会话恢复时校验工具名（避免旧文件里的脏值） */
+const ALL_TOOLS = new Set<string>([
+  'selection',
+  'hand',
+  'rectangle',
+  'ellipse',
+  'diamond',
+  'arrow',
+  'line',
+  'freedraw',
+  'text',
+  'eraser',
+  'laser',
+  'frame',
+  'image',
+  'lasso',
+  'bucket',
+])
 
 /** #rgb / #rrggbb → [r, g, b]（泛洪填充用，非法值退回黑色） */
 function parseHexColor(color: string): [number, number, number] {
@@ -343,8 +364,9 @@ export class Board {
       theme: this.theme,
       pattern: this.prefs.pattern,
       density: this.prefs.gridDensity,
-      background: this.effectiveBackground(),
+      background: this.backgroundState().color,
       backgroundFromFile: this.backgroundFromFile,
+      backgroundAdjusted: this.backgroundState().adjusted,
       canUndo: this.history.canUndo,
       canRedo: this.history.canRedo,
       undoLabel: this.history.undoLabel,
@@ -382,15 +404,25 @@ export class Board {
     }
   }
 
+  /** 当前生效的画布底色（含与主题的明暗调和） */
+  private backgroundState(): { color: string; adjusted: boolean } {
+    const raw = this.docBackground ?? (this.theme === 'dark' ? this.prefs.backgroundDark : this.prefs.backgroundLight)
+    return harmonizeCanvasBackground(raw, this.theme)
+  }
+
   /** 当前生效的画布底色 */
   private effectiveBackground(): string {
-    if (this.docBackground) return themeColor(this.docBackground, this.theme)
-    return this.theme === 'dark' ? this.prefs.backgroundDark : this.prefs.backgroundLight
+    return this.backgroundState().color
   }
 
   /** 底色是否来自文档（导入文件里带的 viewBackgroundColor） */
   get backgroundFromFile() {
     return !!this.docBackground
+  }
+
+  /** 底色是否被主题调和过（深色压暗 / 浅色提亮） */
+  get backgroundAdjusted() {
+    return this.backgroundState().adjusted
   }
 
   /** 设置当前主题下的画布底色（会覆盖文档自带底色） */
@@ -571,6 +603,7 @@ export class Board {
     this.requestStaticRender()
     this.syncTextEditor()
     this.notify()
+    this.scheduleAutosave()
   }
 
   zoomAt(screenX: number, screenY: number, newZoom: number) {
@@ -582,6 +615,7 @@ export class Board {
     this.requestStaticRender()
     this.syncTextEditor()
     this.notify()
+    this.scheduleAutosave()
   }
 
   zoomIn() {
@@ -629,6 +663,7 @@ export class Board {
     this.viewport.scrollY = this.renderer.height / 2 / zoom - centerY
     this.requestStaticRender()
     this.notify()
+    this.scheduleAutosave()
   }
 
   resizeCanvas() {
@@ -708,6 +743,7 @@ export class Board {
     this.updateCursor()
     this.requestRender()
     this.notify()
+    this.scheduleAutosave()
   }
 
   /**
@@ -2492,6 +2528,7 @@ export class Board {
     switch (ix.kind) {
       case 'pan':
         this.notify()
+        this.scheduleAutosave()
         break
       case 'drag':
       case 'resize':
@@ -3088,6 +3125,7 @@ export class Board {
       zoom: this.viewport.zoom,
       selectedIds: [...this.selection],
       theme: this.theme,
+      tool: this.tool,
       gridPattern: this.prefs.pattern,
       gridDensity: this.prefs.gridDensity,
     }
@@ -3109,7 +3147,10 @@ export class Board {
     this.afterChange()
   }
 
-  loadDocument(parsed: ParsedDocument, options: { resetViewport?: boolean } = {}) {
+  loadDocument(
+    parsed: ParsedDocument,
+    options: { resetViewport?: boolean; restoreSession?: boolean } = {},
+  ) {
     this.closeTextEditor()
     this.scene.replaceAll(parsed.elements, parsed.files)
     this.selection.clear()
@@ -3147,6 +3188,16 @@ export class Board {
       })
     }
     savePreferences(this.prefs)
+    // 会话恢复：工具与选中项跟着一起回来，保证重开后观感与关闭前一致
+    if (options.restoreSession) {
+      const ids = (app.selectedIds ?? []).filter((id) => typeof id === 'string' && this.scene.has(id))
+      if (ids.length) {
+        this.selection = new Set(ids)
+        this.selectionRevealed = true
+      }
+      const tool = typeof app.tool === 'string' ? app.tool : ''
+      if (tool && ALL_TOOLS.has(tool) && tool !== this.tool && !this.readOnly) this.setTool(tool as Tool)
+    }
     this.afterChange()
     if (parsed.warnings?.length) {
       this.onRequestUI?.({ type: 'notice', message: parsed.warnings.join('；') })
@@ -3164,15 +3215,37 @@ export class Board {
     void this.flushAutosave()
   }
 
+  /**
+   * 恢复上一次会话：当前文档优先；读不出来时回退到最近一次快照，
+   * 任何一种成功都返回 true，避免刷新后给用户一个空白画布。
+   */
   async loadFromStorage(): Promise<boolean> {
     try {
       const doc = await loadCurrent()
-      if (!doc) return false
-      this.loadDocument(parseDocument(doc), { resetViewport: true })
-      return true
+      if (doc) {
+        this.loadDocument(parseDocument(doc), { resetViewport: true, restoreSession: true })
+        return true
+      }
     } catch {
-      return false
+      /* 当前文档损坏，走快照回退 */
     }
+    try {
+      const snaps = await listSnapshots()
+      for (const meta of snaps) {
+        try {
+          const doc = await getSnapshot(meta.id)
+          if (!doc) continue
+          this.loadDocument(parseDocument(doc), { resetViewport: true, restoreSession: true })
+          this.onRequestUI?.({ type: 'notice', message: '本地缓存不可用，已回退到最近一次快照' })
+          return true
+        } catch {
+          continue
+        }
+      }
+    } catch {
+      /* 快照也读不出来就交给调用方提示 */
+    }
+    return false
   }
 
   private scheduleAutosave() {

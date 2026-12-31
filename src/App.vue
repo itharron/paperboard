@@ -11,10 +11,9 @@ import SnapshotsDialog from './ui/SnapshotsDialog.vue'
 import LibraryPanel from './ui/LibraryPanel.vue'
 import HelpDialog from './ui/HelpDialog.vue'
 import PreferencesDialog from './ui/PreferencesDialog.vue'
-import CanvasBackgroundMenu from './ui/CanvasBackgroundMenu.vue'
 import Icon from './ui/Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './ui/context'
-import { setDesktopNotice, takeStartupDocument } from './desktop'
+import { installCloseFlush, setDesktopNotice, takeStartupDocument } from './desktop'
 import type { Theme } from './engine/types'
 
 type DialogName = 'export' | 'share' | 'snapshots' | 'library' | 'help' | 'command' | 'prefs'
@@ -167,6 +166,8 @@ onMounted(async () => {
   boardRef.value = board
   // 桌面版：原生保存/打开的结果通过同一个 toast 通道反馈
   setDesktopNotice((message, isError) => showToast(message, !!isError))
+  // 桌面版关窗前落盘，保证下次启动恢复到关闭前的状态
+  void installCloseFlush(() => board.flushAutosave())
 
   board.onRequestUI = (req) => {
     if (req.type === 'error') {
@@ -280,8 +281,6 @@ onBeforeUnmount(() => {
         <Icon name="fit" :size="16" />
       </button>
     </div>
-
-    <CanvasBackgroundMenu v-if="!readOnly" />
 
     <div class="hintbar">
       <span v-if="hint">{{ hint }}</span>

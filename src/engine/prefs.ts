@@ -103,6 +103,76 @@ export const CANVAS_BACKGROUND_PRESETS: Record<Theme, { label: string; color: st
   ],
 }
 
+/** 深/浅主题各自往这个锚点色靠，避免刺眼反差 */
+const DARK_BACKGROUND_ANCHOR = { r: 18, g: 18, b: 18 }
+const LIGHT_BACKGROUND_ANCHOR = { r: 255, g: 255, b: 255 }
+
+function parseHexColor(color: string): { r: number; g: number; b: number } | null {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim())
+  if (!m) return null
+  let raw = m[1]
+  if (raw.length === 3) raw = raw[0] + raw[0] + raw[1] + raw[1] + raw[2] + raw[2]
+  return {
+    r: parseInt(raw.slice(0, 2), 16),
+    g: parseInt(raw.slice(2, 4), 16),
+    b: parseInt(raw.slice(4, 6), 16),
+  }
+}
+
+function toHexColor(c: { r: number; g: number; b: number }): string {
+  return (
+    '#' +
+    [c.r, c.g, c.b]
+      .map((v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0'))
+      .join('')
+  )
+}
+
+function mixRgb(
+  from: { r: number; g: number; b: number },
+  to: { r: number; g: number; b: number },
+  k: number,
+): { r: number; g: number; b: number } {
+  return {
+    r: from.r + (to.r - from.r) * k,
+    g: from.g + (to.g - from.g) * k,
+    b: from.b + (to.b - from.b) * k,
+  }
+}
+
+/** 相对亮度（0–1），用来判断底色和当前主题是否冲突 */
+export function colorLuminance(color: string): number | null {
+  const rgb = parseHexColor(color)
+  if (!rgb) return null
+  const [r, g, b] = [rgb.r, rgb.g, rgb.b].map((v) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/**
+ * 画布底色与主题的自动调和：深色主题压暗过亮的底色，浅色主题提亮过暗的底色，
+ * 只改明暗、保留色相。非 hex（transparent / rgba）原样返回。
+ */
+export function harmonizeCanvasBackground(
+  color: string,
+  theme: Theme,
+): { color: string; adjusted: boolean } {
+  const rgb = parseHexColor(color)
+  const lum = colorLuminance(color)
+  if (!rgb || lum === null) return { color, adjusted: false }
+  if (theme === 'dark' && lum > 0.3) {
+    const k = Math.min(1, (lum - 0.3) / 0.7)
+    return { color: toHexColor(mixRgb(rgb, DARK_BACKGROUND_ANCHOR, 0.7 + 0.22 * k)), adjusted: true }
+  }
+  if (theme === 'light' && lum < 0.5) {
+    const k = Math.min(1, (0.5 - lum) / 0.5)
+    return { color: toHexColor(mixRgb(rgb, LIGHT_BACKGROUND_ANCHOR, 0.6 + 0.3 * k)), adjusted: true }
+  }
+  return { color, adjusted: false }
+}
+
 export const DEFAULT_PREFS: Preferences = {
   theme: 'light',
   pattern: 'dots',

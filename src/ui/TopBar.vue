@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue'
 import Icon from './Icon.vue'
+import CanvasBackgroundMenu from './CanvasBackgroundMenu.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
 
 const boardRef = inject(BOARD_KEY)!
@@ -161,6 +162,7 @@ function clearCanvas() {
       >
         <Icon name="grid" :size="18" />
       </button>
+      <CanvasBackgroundMenu v-if="!readOnly" />
       <button class="icon-btn" :title="theme === 'dark' ? '切换到浅色' : '切换到深色'" @click="emit('theme')">
         <Icon :name="theme === 'dark' ? 'sun' : 'moon'" :size="18" />
       </button>

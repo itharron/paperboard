@@ -59,3 +59,33 @@ export async function takeStartupDocument(): Promise<unknown> {
     return null
   }
 }
+
+/**
+ * 关窗前先把会话写盘：否则「改完工具/缩放完立刻关窗」会恢复到上一次落盘的状态。
+ * 写盘最多等 1.5 秒，超时也照常关闭，避免卡住用户。
+ */
+export async function installCloseFlush(flush: () => Promise<void>): Promise<void> {
+  if (!isDesktop()) return
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window')
+    const win = getCurrentWindow()
+    let closing = false
+    await win.onCloseRequested(async (event) => {
+      if (closing) return
+      closing = true
+      event.preventDefault()
+      try {
+        await Promise.race([flush(), new Promise((resolve) => setTimeout(resolve, 1500))])
+      } catch {
+        /* 写盘失败也要让用户能关窗 */
+      }
+      try {
+        await win.destroy()
+      } catch {
+        await win.close()
+      }
+    })
+  } catch {
+    /* 拿不到窗口就退回系统默认关闭行为 */
+  }
+}

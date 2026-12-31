@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
-import Icon from './Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
 import { CANVAS_BACKGROUND_PRESETS } from '../engine/prefs'
 
@@ -16,6 +15,7 @@ const current = computed(() =>
   themeKey.value === 'dark' ? snap.value?.prefs.backgroundDark : snap.value?.prefs.backgroundLight,
 )
 const fromFile = computed(() => snap.value?.backgroundFromFile ?? false)
+const adjusted = computed(() => snap.value?.backgroundAdjusted ?? false)
 const shown = computed(() => snap.value?.background ?? '#ffffff')
 
 function setBackground(color: string) {
@@ -49,13 +49,12 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" class="bg-menu">
     <button
-      class="bg-menu-btn panel"
+      class="icon-btn"
       :title="`画布底色 ${shown}（点击选择）`"
       :aria-expanded="open"
       @click="open = !open"
     >
       <span class="bg-menu-dot" :style="{ background: shown }"></span>
-      <Icon name="grid" :size="14" />
     </button>
 
     <div v-if="open" class="bg-menu-pop panel">
@@ -77,6 +76,9 @@ onBeforeUnmount(() => {
       <div class="bg-menu-foot">
         <span class="pref-hint" style="margin: 0">当前 {{ shown }}</span>
         <button v-if="fromFile" class="btn small ghost" @click="resetDefault">恢复主题默认</button>
+      </div>
+      <div v-if="adjusted" class="pref-hint">
+        这个底色与{{ themeKey === 'dark' ? '深色' : '浅色' }}主题反差太大，已自动{{ themeKey === 'dark' ? '压暗' : '提亮' }}后再显示
       </div>
       <div class="pref-hint">浅色与深色各记一套，随主题分别生效</div>
     </div>

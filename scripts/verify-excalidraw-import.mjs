@@ -351,6 +351,9 @@ async function main() {
   check('命中测试：笔画上能命中该笔画', hit.contains, `命中 ${hit.count} 个元素（含目标=${hit.contains}）`)
 
   // 真点一下：导入的笔画要能被选中（可编辑）
+  // 会话恢复会把上次的工具带回来，这里显式切回选择工具，避免拿绘图工具去点
+  await evaluate('__paperboard.setTool("selection"); 1')
+  await sleep(120)
   const dragInfo = await evaluate(`(() => {
     const el = __paperboard.scene.elements[Math.floor(__paperboard.scene.elements.length / 2)]
     __paperboard.setSelection([])

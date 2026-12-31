@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 专项自检：选中框可见性 / 偏好默认样式去重 / 画布底色与主色。
  * 用法：pnpm dev + 带 --remote-debugging-port=9222 的 Chrome 打开页面，然后 node scripts/verify-selection-bg.mjs
  */
@@ -235,13 +235,13 @@ async function main() {
   // 关闭弹窗。属性面板改为按工具/元素 schema 条件渲染：选择工具空选中不渲染绘制属性
   await evaluate(`document.querySelector('.dialog-header .icon-btn').click(); 1`)
   await sleep(350)
-  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await evaluate(`document.querySelector('.bg-menu .icon-btn').click(); 1`)
   await sleep(260)
   const bgMenuProbe = await evaluate(`(() => {
     const pop = document.querySelector('.bg-menu-pop')
     return { presets: pop ? pop.querySelectorAll('.bg-swatch').length : 0 }
   })()`)
-  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await evaluate(`document.querySelector('.bg-menu .icon-btn').click(); 1`)
   await sleep(160)
   check(
     '画布左下角独立底色按钮：点开直接是浅色 5 档色块',
@@ -302,7 +302,7 @@ async function main() {
   const bgDefault = await evaluate(
     '({ bg: __paperboard.snapshot().background, fromFile: __paperboard.snapshot().backgroundFromFile })',
   )
-  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await evaluate(`document.querySelector('.bg-menu .icon-btn').click(); 1`)
   await sleep(250)
   await evaluate(`document.querySelectorAll('.bg-menu-pop .bg-swatch')[1].click(); 1`)
   await sleep(250)
@@ -346,7 +346,7 @@ async function main() {
     '({ bg: __paperboard.snapshot().background, fromFile: __paperboard.snapshot().backgroundFromFile })',
   )
   await evaluate(`(() => {
-    if (!document.querySelector('.bg-menu-pop')) document.querySelector('.bg-menu .bg-menu-btn').click()
+    if (!document.querySelector('.bg-menu-pop')) document.querySelector('.bg-menu .icon-btn').click()
     return 1
   })()`)
   await sleep(300)

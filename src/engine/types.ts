@@ -155,6 +155,8 @@ export interface AppStateDoc {
   zoom: number
   selectedIds?: string[]
   theme?: Theme
+  /** 上次使用的工具（会话恢复用，打开外部文件时不生效） */
+  tool?: string
   /** 背景图案与密度（便于分享/文件还原外观） */
   gridPattern?: BackgroundPattern
   gridDensity?: number
