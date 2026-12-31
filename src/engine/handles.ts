@@ -38,11 +38,11 @@ export function frameLocalToScene(f: SelectionFrame, lx: number, ly: number) {
   return { x: rx, y: ry }
 }
 
-/** 场景坐标 → 帧内局部点 */
+/** 场景坐标 → 帧内局部点（相对帧左上角） */
 export function sceneToFrameLocal(f: SelectionFrame, x: number, y: number) {
   const c = frameCenter(f)
   const [rx, ry] = rotatePoint(x, y, c.x, c.y, -f.angle)
-  return { x: rx, y: ry }
+  return { x: rx - f.x, y: ry - f.y }
 }
 
 export function handleLocalPoints(f: SelectionFrame): Record<Exclude<HandleType, 'rotation'>, { x: number; y: number }> {

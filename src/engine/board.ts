@@ -76,6 +76,7 @@ import {
 } from './storage'
 import { TextEditor } from './textEditor'
 import { createBuiltinLibrary, parseLibraryFile, serializeLibrary, type LibraryItem } from './library'
+import { naturalTextWidth } from './text'
 import type { AppStateDoc, Bounds, ElementStyle, PbElement, Point, Theme, Viewport } from './types'
 
 export type Tool =
@@ -202,11 +203,13 @@ export class Board {
 
   private needsStatic = true
   private rafId = 0
+  private lastFrameAt = 0
   private notifyScheduled = false
   private listeners = new Set<() => void>()
   private autosaveTimer: number | null = null
   private lastSavedAt: number | null = null
   private clipboard: PbElement[] = []
+  private lastManualPasteAt = 0
 
   onRequestUI: ((req: UIRequest) => void) | null = null
 
@@ -319,6 +322,14 @@ export class Board {
   private frame = () => {
     this.rafId = 0
     if (this.editingTextId) this.animatedIds.add(this.editingTextId)
+    // 激光笔：松手后 0.7s 内淡出
+    const now = performance.now()
+    const dt = this.lastFrameAt ? Math.min(now - this.lastFrameAt, 100) : 16
+    this.lastFrameAt = now
+    if (this.interaction?.kind !== 'laser' && this.laserTrails.length) {
+      for (const trail of this.laserTrails) trail.alpha -= dt / 700
+      this.laserTrails = this.laserTrails.filter((t) => t.alpha > 0)
+    }
     const overlay = this.buildOverlay()
     const config = this.config()
     if (this.needsStatic) {
@@ -726,7 +737,10 @@ export class Board {
     if (!selected.length) return
     this.clipboard = JSON.parse(JSON.stringify(selected))
     try {
-      void navigator.clipboard?.writeText(JSON.stringify({ type: 'paperboard/clipboard', elements: selected }))
+      // 系统剪贴板只是尽力而为：无焦点/无权限时忽略
+      navigator.clipboard
+        ?.writeText(JSON.stringify({ type: 'paperboard/clipboard', elements: selected }))
+        .catch(() => undefined)
     } catch {
       /* 忽略剪贴板权限错误 */
     }
@@ -737,25 +751,29 @@ export class Board {
     this.deleteSelection()
   }
 
-  async paste() {
+  paste() {
     if (this.readOnly) return
-    let elements: PbElement[] = this.clipboard
-    try {
-      const text = await navigator.clipboard?.readText()
-      if (text) {
-        const parsed = JSON.parse(text) as { type?: string; elements?: PbElement[] } | PbElement[]
-        if (Array.isArray(parsed)) elements = parsed
-        else if (parsed && Array.isArray(parsed.elements)) elements = parsed.elements
-      }
-    } catch {
-      /* 使用内部剪贴板 */
+    if (!this.clipboard.length) {
+      this.onRequestUI?.({ type: 'error', message: '剪贴板为空' })
+      return
     }
-    if (!elements.length) return
+    this.lastManualPasteAt = Date.now()
+    this.insertClonedElements(this.clipboard, 16, 16)
+  }
+
+  /** 把一批元素克隆进画布（粘贴 / 系统剪贴板 / 库插入共用） */
+  insertClonedElements(source: PbElement[], offsetX: number, offsetY: number) {
+    if (this.readOnly || !source.length) return
     const idMap = new Map<string, string>()
-    const copies = elements.map((el) => {
-      const copy = duplicateElement(el, 16, 16)
+    const groupMap = new Map<string, string>()
+    const copies = source.map((el) => {
+      const copy = duplicateElement(el, offsetX, offsetY)
       copy.isDeleted = false
       idMap.set(el.id, copy.id)
+      copy.groupIds = (el.groupIds ?? []).map((g) => {
+        if (!groupMap.has(g)) groupMap.set(g, nanoid('grp-'))
+        return groupMap.get(g)!
+      })
       return copy
     })
     for (const copy of copies) {
@@ -765,11 +783,29 @@ export class Board {
       if (copy.endBinding && idMap.has(copy.endBinding.elementId)) {
         copy.endBinding = { ...copy.endBinding, elementId: idMap.get(copy.endBinding.elementId)! }
       } else copy.endBinding = null
+      if (copy.frameId) copy.frameId = idMap.get(copy.frameId) ?? null
     }
     this.change('粘贴', copies.map((c) => c.id), () => {
       this.scene.addAll(copies)
     })
     this.setSelection(copies.map((c) => c.id))
+  }
+
+  /** 系统粘贴（支持从另一个标签页/本应用外部粘贴元素 JSON） */
+  private onPaste = (e: ClipboardEvent) => {
+    if (this.readOnly) return
+    if (Date.now() - this.lastManualPasteAt < 400) return
+    const text = e.clipboardData?.getData('text/plain')
+    if (!text) return
+    try {
+      const parsed = JSON.parse(text) as { elements?: PbElement[] } | PbElement[]
+      const elements = Array.isArray(parsed) ? parsed : (parsed?.elements ?? [])
+      if (!elements.length) return
+      e.preventDefault()
+      this.insertClonedElements(elements, 16, 16)
+    } catch {
+      /* 不是元素数据，交给浏览器默认行为 */
+    }
   }
 
   groupSelection() {
@@ -924,21 +960,27 @@ export class Board {
 
   /* ------------------------------- 文本编辑 -------------------------------- */
 
-  startTextEditing(id: string, isNew = false, fixedWidth = false) {
+  startTextEditing(id: string, isNew = false) {
     const el = this.scene.get(id)
     if (!el || el.type !== 'text' || this.readOnly) return
     this.commitTextEditing()
     this.editingTextId = id
-    this.editingFixedWidth = fixedWidth
+    // 宽度≈自然宽度时按「自动宽度」编辑，否则保留固定宽度折行
+    this.editingFixedWidth = isNew ? false : !this.isAutoWidthText(el)
     this.textEditBefore = snapshotOf(this.scene.elements, [id])[0] ?? null
     if (isNew) {
       el.text = ''
       el.versionNonce = newVersionNonce()
     }
     this.animatedIds.add(id)
-    this.textEditor.openFor(el, this.viewport, this.theme, isNew)
+    this.textEditor.openFor(el, this.viewport, this.theme, isNew, !this.editingFixedWidth)
     this.requestStaticRender()
     this.notify()
+  }
+
+  private isAutoWidthText(el: PbElement): boolean {
+    const natural = naturalTextWidth(el.text, el.fontSize, el.fontFamily)
+    return el.width <= natural + 1.5
   }
 
   private updateEditingText(text: string) {
@@ -950,14 +992,14 @@ export class Board {
     applyTextLayout(el, this.editingFixedWidth ? el.width : null)
     el.versionNonce = newVersionNonce()
     this.scene.touch()
-    this.textEditor.sync(el, this.viewport, this.theme)
+    this.textEditor.sync(el, this.viewport, this.theme, !this.editingFixedWidth)
     this.requestRender()
   }
 
   private syncTextEditor() {
     if (!this.editingTextId) return
     const el = this.scene.get(this.editingTextId)
-    if (el) this.textEditor.sync(el, this.viewport, this.theme)
+    if (el) this.textEditor.sync(el, this.viewport, this.theme, !this.editingFixedWidth)
   }
 
   private closeTextEditor() {
@@ -1122,6 +1164,7 @@ export class Board {
     c.addEventListener('contextmenu', this.onContextMenu)
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
+    window.addEventListener('paste', this.onPaste)
   }
 
   private detachEvents() {
@@ -1135,6 +1178,7 @@ export class Board {
     c.removeEventListener('contextmenu', this.onContextMenu)
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
+    window.removeEventListener('paste', this.onPaste)
   }
 
   private onContextMenu = (e: MouseEvent) => {
@@ -1215,7 +1259,7 @@ export class Board {
         this.startFreedraw(sceneX, sceneY)
         break
       case 'text':
-        this.startTextCreation(sceneX, sceneY, sx, sy)
+        this.startTextCreation(sceneX, sceneY)
         break
       case 'eraser':
         this.startErase(sceneX, sceneY)
@@ -1367,20 +1411,16 @@ export class Board {
     this.requestStaticRender()
   }
 
-  private startTextCreation(sceneX: number, sceneY: number, sx: number, sy: number) {
+  private startTextCreation(sceneX: number, sceneY: number) {
     const style = { ...this.style }
     const el = newTextElement('', style, sceneX, sceneY)
-    el.width = 240
-    el.height = el.fontSize * 1.25
     this.scene.add(el)
     this.setTool('selection')
     this.setSelection([el.id])
     this.textEditBefore = null
-    this.startTextEditing(el.id, true, true)
+    this.startTextEditing(el.id, true)
     this.animatedIds.add(el.id)
     this.requestStaticRender()
-    void sx
-    void sy
   }
 
   private startErase(sceneX: number, sceneY: number) {
@@ -1487,7 +1527,7 @@ export class Board {
         break
       }
       case 'laser': {
-        ix.trail.points.push([sceneX, sceneY])
+        if (ix.trail.points.length < 3000) ix.trail.points.push([sceneX, sceneY])
         this.scheduleFrame()
         break
       }
@@ -1779,6 +1819,14 @@ export class Board {
       case 'drag':
       case 'resize':
       case 'rotate': {
+        // 只是点了一下（没有实际位移）就不写历史
+        const noop = ix.kind === 'drag' && !ix.moved
+        if (noop) {
+          this.ix = null
+          this.animatedIds.clear()
+          this.requestStaticRender()
+          break
+        }
         const movingIds = new Set(ix.originals.map((o) => o.id))
         // 松手时才重新判断箭头吸附
         const affected = this.refreshArrowsFor(movingIds, true)
@@ -1848,8 +1896,7 @@ export class Board {
       const pts = el.points
       const dist = Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1])
       if (dist * this.viewport.zoom < 4) {
-        // 单击模式：进入多段线绘制
-        this.commitIx()
+        // 单击模式：进入多段线绘制（历史事务保持打开，直到用户回车/双击结束）
         this.animatedIds.delete(el.id)
         this.pendingLinearId = el.id
         this.requestStaticRender()
@@ -2004,7 +2051,7 @@ export class Board {
     })
     if (hit) {
       if (hit.type === 'text') {
-        this.startTextEditing(hit.id, false, false)
+        this.startTextEditing(hit.id, false)
       } else if (hit.type === 'frame') {
         // 双击 frame 标题可重命名
         const frameLocalY = sceneY - hit.y
@@ -2023,12 +2070,10 @@ export class Board {
     // 空白处双击 → 新建文本
     const style = { ...this.style }
     const el = newTextElement('', style, sceneX, sceneY)
-    el.width = 240
-    el.height = el.fontSize * 1.25
     this.scene.add(el)
     this.setSelection([el.id])
     this.textEditBefore = null
-    this.startTextEditing(el.id, true, true)
+    this.startTextEditing(el.id, true)
     this.requestStaticRender()
   }
 
@@ -2037,16 +2082,21 @@ export class Board {
     if (!id) return
     this.pendingLinearId = null
     const el = this.scene.get(id)
-    if (!el) return
+    if (!el) {
+      this.ix = null
+      return
+    }
     if (!commit) {
       this.scene.remove([id])
       this.selection.delete(id)
       this.animatedIds.delete(id)
+      this.ix = null
       this.afterChange()
       return
     }
     this.bindArrowEnds(el)
     this.animatedIds.delete(id)
+    this.commitIx()
     this.afterChange()
   }
 
@@ -2258,7 +2308,7 @@ export class Board {
         }
         const selected = this.getSelected()
         if (selected.length === 1 && selected[0].type === 'text') {
-          this.startTextEditing(selected[0].id, false, false)
+          this.startTextEditing(selected[0].id, false)
           return
         }
         return

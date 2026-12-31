@@ -109,6 +109,12 @@ function onBeforeUnload() {
   void boardRef.value?.flushAutosave()
 }
 
+function onHashChange() {
+  // 只有 hash 变化时浏览器不会重新加载页面，这里整页刷新一次，
+  // 复用挂载阶段的分享链接解析流程（只读视图）。
+  if (window.location.hash.includes('json=')) window.location.reload()
+}
+
 function onDrop(e: DragEvent) {
   e.preventDefault()
   const board = boardRef.value
@@ -175,6 +181,11 @@ onMounted(async () => {
   board.resizeCanvas()
 
   window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('hashchange', onHashChange)
+  // 开发模式下把引擎实例挂到 window，方便调试与自动化自检
+  if (import.meta.env.DEV) {
+    ;(window as unknown as Record<string, unknown>).__paperboard = board
+  }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') void board.flushAutosave()
   })
@@ -184,13 +195,22 @@ onBeforeUnmount(() => {
   unsubscribe?.()
   resizeObserver?.disconnect()
   window.removeEventListener('beforeunload', onBeforeUnload)
+  window.removeEventListener('hashchange', onHashChange)
   boardRef.value?.destroy()
 })
 </script>
 
 <template>
   <div class="app" :class="{ dark: theme === 'dark' }">
-    <div ref="host" class="canvas-host" @dragover.prevent @drop="onDrop"></div>
+    <div
+      ref="host"
+      class="canvas-host"
+      role="application"
+      aria-label="手绘画布"
+      tabindex="0"
+      @dragover.prevent
+      @drop="onDrop"
+    ></div>
 
     <TopBar
       @dialog="(name) => (dialog = name)"
@@ -245,6 +265,9 @@ onBeforeUnmount(() => {
         </button>
       </span>
       <span v-if="snap" style="opacity: 0.7">{{ snap.elementCount }} 元素</span>
+      <span v-if="snap && snap.elementCount" style="opacity: 0.45" title="静止层重绘耗时 / 可见元素数">
+        {{ snap.stats.drawn }}/{{ snap.stats.visible }} · {{ snap.stats.ms.toFixed(1) }}ms
+      </span>
     </div>
 
     <CommandPalette

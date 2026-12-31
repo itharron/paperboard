@@ -1,7 +1,6 @@
 import {
   distanceToSegment,
   elementCenter,
-  isTransparent,
   pointInPolygon,
   rotatePoint,
 } from './math'
@@ -9,14 +8,11 @@ import type { PbElement, Point } from './types'
 
 const FRAME_TITLE_HEIGHT = 28
 
-/** 是否算「有填充」（决定内部是否可点中） */
-function hasFill(el: PbElement) {
-  return !isTransparent(el.backgroundColor)
-}
-
 function pointInRotated(el: PbElement, x: number, y: number): Point {
   const [cx, cy] = elementCenter(el)
-  return rotatePoint(x, y, cx, cy, -el.angle)
+  // 先绕中心反向旋转，再平移到元素局部坐标（相对左上角）
+  const [rx, ry] = rotatePoint(x, y, cx, cy, -el.angle)
+  return [rx - el.x, ry - el.y]
 }
 
 function rectBorderDistance(lx: number, ly: number, w: number, h: number) {
@@ -42,7 +38,8 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
       if (el.type === 'image') {
         return lx >= -t && lx <= w + t && ly >= -t && ly <= h + t
       }
-      if (hasFill(el) && lx >= 0 && ly >= 0 && lx <= w && ly <= h) return true
+      // 未填充的矩形也允许点内部选中（和 Excalidraw 一致，否则必须精准点到描边上）
+      if (lx >= 0 && ly >= 0 && lx <= w && ly <= h) return true
       return rectBorderDistance(lx, ly, w, h) <= t
     }
     case 'ellipse': {
@@ -52,7 +49,7 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
       const nx = (lx - rx) / rx
       const ny = (ly - ry) / ry
       const d = Math.hypot(nx, ny)
-      if (hasFill(el) && d <= 1) return true
+      if (d <= 1) return true
       return Math.abs(d - 1) * Math.min(rx, ry) <= t
     }
     case 'diamond': {
@@ -65,7 +62,7 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
         [cx, h],
         [0, cy],
       ]
-      if (hasFill(el) && pointInPolygon([lx, ly], poly)) return true
+      if (pointInPolygon([lx, ly], poly)) return true
       let min = Infinity
       for (let i = 0; i < poly.length; i++) {
         const a = poly[i]

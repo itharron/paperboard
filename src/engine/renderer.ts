@@ -89,6 +89,8 @@ export class Renderer {
 
   /** 统计信息，便于性能自检 */
   lastStaticStats = { visible: 0, drawn: 0, ms: 0 }
+  /** 静止层被整层重绘的次数（自检用：拖拽期间不应增长） */
+  staticRenderCount = 0
 
   constructor(container: HTMLElement) {
     this.container = container
@@ -290,6 +292,7 @@ export class Renderer {
     hiddenId: string | null = null,
   ) {
     const t0 = performance.now()
+    this.staticRenderCount++
     const ctx = this.sctx
     this.setFiles(scene.files)
     ctx.setTransform(1, 0, 0, 1, 0, 0)

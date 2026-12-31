@@ -87,12 +87,12 @@ export class TextEditor {
     return text.replace(/\n$/, '')
   }
 
-  openFor(el: PbElement, viewport: Viewport, theme: Theme, selectAll = false) {
+  openFor(el: PbElement, viewport: Viewport, theme: Theme, selectAll = false, autoWidth = false) {
     const div = this.ensureDiv()
     this.open = true
     div.style.display = 'block'
     div.textContent = el.text
-    this.sync(el, viewport, theme)
+    this.sync(el, viewport, theme, autoWidth)
     requestAnimationFrame(() => {
       div.focus({ preventScroll: true })
       const selection = window.getSelection()
@@ -110,7 +110,7 @@ export class TextEditor {
   }
 
   /** 元素变化后同步位置与字号 */
-  sync(el: PbElement, viewport: Viewport, theme: Theme) {
+  sync(el: PbElement, viewport: Viewport, theme: Theme, autoWidth = false) {
     if (!this.div) return
     const [sx, sy] = sceneToScreen(el.x, el.y, viewport.scrollX, viewport.scrollY, viewport.zoom)
     const zoom = viewport.zoom
@@ -118,7 +118,16 @@ export class TextEditor {
     const height = Math.max(el.height * zoom, el.fontSize * zoom * 1.25)
     this.div.style.left = `${sx}px`
     this.div.style.top = `${sy}px`
-    this.div.style.width = `${width}px`
+    if (autoWidth) {
+      // 自动宽度：不自动折行，靠输入自然撑宽（提交时再按宽度折行）
+      this.div.style.whiteSpace = 'pre'
+      this.div.style.width = 'auto'
+      this.div.style.minWidth = '4px'
+    } else {
+      this.div.style.whiteSpace = 'pre-wrap'
+      this.div.style.width = `${width}px`
+      this.div.style.minWidth = ''
+    }
     this.div.style.minHeight = `${height}px`
     this.div.style.fontSize = `${el.fontSize * zoom}px`
     this.div.style.fontFamily = getFontFamily(el.fontFamily)
