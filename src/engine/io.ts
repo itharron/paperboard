@@ -1,6 +1,13 @@
 /** 浏览器 IO 小工具 */
 
+import { isDesktop, saveBlobNative } from '../desktop'
+
 export function downloadBlob(blob: Blob, filename: string) {
+  // 桌面壳里没有浏览器的下载目录，改走系统「另存为」对话框
+  if (isDesktop()) {
+    void saveBlobNative(blob, filename)
+    return
+  }
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

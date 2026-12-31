@@ -13,6 +13,7 @@ import HelpDialog from './ui/HelpDialog.vue'
 import PreferencesDialog from './ui/PreferencesDialog.vue'
 import Icon from './ui/Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './ui/context'
+import { setDesktopNotice, takeStartupDocument } from './desktop'
 import type { Theme } from './engine/types'
 
 type DialogName = 'export' | 'share' | 'snapshots' | 'library' | 'help' | 'command' | 'prefs'
@@ -150,6 +151,8 @@ function onDrop(e: DragEvent) {
 onMounted(async () => {
   const board = new Board(host.value!)
   boardRef.value = board
+  // 桌面版：原生保存/打开的结果通过同一个 toast 通道反馈
+  setDesktopNotice((message, isError) => showToast(message, !!isError))
 
   board.onRequestUI = (req) => {
     if (req.type === 'error') {
@@ -179,9 +182,16 @@ onMounted(async () => {
     board.setReadOnly(true)
     shareMode.value = true
   } else {
-    const restored = await board.loadFromStorage()
-    if (!restored) {
-      showToast('欢迎，按 R 画矩形、Ctrl+K 打开命令面板')
+    // 桌面版可能由「带文件启动」唤起，优先打开它，其次才恢复本地缓存
+    const opened = await takeStartupDocument()
+    if (opened) {
+      board.loadDocumentJSON(opened)
+      showToast('已打开本地画布文件')
+    } else {
+      const restored = await board.loadFromStorage()
+      if (!restored) {
+        showToast('欢迎，按 R 画矩形、Ctrl+K 打开命令面板')
+      }
     }
   }
   board.resizeCanvas()
