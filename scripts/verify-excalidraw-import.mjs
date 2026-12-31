@@ -214,11 +214,18 @@ async function main() {
     __paperboard.forceRender()
     const c = __paperboard.renderer.staticCanvas
     const ctx = c.getContext('2d')
-    // 取右下角一块远离内容的区域（内容包围盒在场景左侧）
-    const x = Math.round(c.width - 30)
-    const y = Math.round(c.height - 30)
-    const d = ctx.getImageData(x, y, 1, 1).data
-    return [d[0], d[1], d[2]]
+    // 取右下角一块远离内容的区域（内容包围盒在场景左侧）；
+    // 单点可能正好落在网格点上，这里取 24x24 块里出现最多的颜色当底色
+    const x = Math.round(c.width - 54)
+    const y = Math.round(c.height - 54)
+    const d = ctx.getImageData(x, y, 24, 24).data
+    const tally = new Map()
+    for (let i = 0; i < d.length; i += 4) {
+      const key = d[i] + ',' + d[i + 1] + ',' + d[i + 2]
+      tally.set(key, (tally.get(key) ?? 0) + 1)
+    }
+    const best = [...tally.entries()].sort((a, b) => b[1] - a[1])[0][0]
+    return best.split(',').map(Number)
   })()`)
   check(
     '静止层确实铺了文件底色（#fffce8 = 255,252,232）',
