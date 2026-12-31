@@ -34,14 +34,30 @@ const canUndo = computed(() => snap.value?.canUndo ?? false)
 const canRedo = computed(() => snap.value?.canRedo ?? false)
 const currentTool = computed(() => snap.value?.tool ?? 'selection')
 const readOnly = computed(() => snap.value?.readOnly ?? false)
+const stickyOn = computed(() => snap.value?.prefs?.stickyTool ?? false)
 
 function setTool(tool: Tool) {
   boardRef.value?.setTool(tool)
+}
+
+/** 粘滞工具开关：与偏好设置里的同名开关共用一个数据源，天然双向同步 */
+function toggleSticky() {
+  boardRef.value?.setStickyTool(!stickyOn.value)
 }
 </script>
 
 <template>
   <div class="toolbar panel">
+    <button
+      class="icon-btn sticky-btn"
+      :class="{ 'is-active': stickyOn }"
+      :title="`粘滞工具（${stickyOn ? '已开启：画完保持当前工具' : '已关闭：画完回到选择'}）`"
+      :aria-pressed="stickyOn"
+      :disabled="readOnly"
+      @click="toggleSticky"
+    >
+      <Icon name="pin" :size="18" />
+    </button>
     <button
       v-for="item in tools"
       :key="item.tool"

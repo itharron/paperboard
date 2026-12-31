@@ -217,6 +217,7 @@ onBeforeUnmount(() => {
     <TopBar
       @dialog="(name) => (dialog = name)"
       @theme="toggleTheme"
+      @toast="(msg) => showToast(msg)"
     />
 
     <Toolbar />

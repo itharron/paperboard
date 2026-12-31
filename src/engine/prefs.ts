@@ -76,7 +76,7 @@ export const DEFAULT_PREFS: Preferences = {
     guide: 'off',
   },
   penStrength: 55,
-  stickyTool: false,
+  stickyTool: true,
   defaultStyle: {
     strokeColor: '#1e1e1e',
     backgroundColor: 'transparent',

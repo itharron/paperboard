@@ -10,6 +10,7 @@ const menuOpen = ref(false)
 const emit = defineEmits<{
   dialog: [name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'command' | 'prefs']
   theme: []
+  toast: [message: string]
 }>()
 
 const theme = computed(() => snap.value?.theme ?? 'light')
@@ -42,6 +43,41 @@ function newDocument() {
   boardRef.value?.newDocument()
   void boardRef.value?.flushAutosave()
 }
+
+function openFile() {
+  void boardRef.value?.openFile()
+}
+
+function importImage() {
+  void boardRef.value?.pickAndInsertImage()
+}
+
+function importJSON() {
+  void boardRef.value?.importFile()
+}
+
+function saveFile() {
+  void boardRef.value?.saveFile()
+}
+
+function exportPNG() {
+  void boardRef.value?.exportPNG({ scale: 2, transparent: false, selectionOnly: false })
+}
+
+function exportSVG() {
+  boardRef.value?.exportSVG({ transparent: false, selectionOnly: false })
+}
+
+async function copyShareLink() {
+  const link = await boardRef.value?.copyShareLink()
+  emit('toast', link ? '分享链接已复制到剪贴板（同时写入地址栏）' : '分享链接生成失败')
+}
+
+function clearCanvas() {
+  if ((snap.value?.elementCount ?? 0) === 0) return
+  if (!window.confirm('清空整个画布？这一步可以撤销。')) return
+  boardRef.value?.clearCanvas()
+}
 </script>
 
 <template>
@@ -59,27 +95,51 @@ function newDocument() {
         </button>
       </div>
 
-      <div v-if="menuOpen" class="panel" style="position: absolute; top: 52px; left: 0; width: 210px; padding: 6px; z-index: 40">
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(newDocument)">
+      <div
+        v-if="menuOpen"
+        class="panel menu-pop"
+        style="position: absolute; top: 52px; left: 0; width: 244px; padding: 6px; z-index: 40; pointer-events: auto"
+      >
+        <button class="icon-btn menu-item" @click="menuAction(newDocument)">
           <Icon name="newFile" :size="16" /><span>新建画布</span>
         </button>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => boardRef?.openFile())">
-          <Icon name="folder" :size="16" /><span>打开 .excalidraw</span>
+        <button class="icon-btn menu-item" @click="menuAction(openFile)">
+          <Icon name="folder" :size="16" /><span>打开本地文件（.excalidraw）</span>
         </button>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => boardRef?.saveFile())">
-          <Icon name="save" :size="16" /><span>保存文件</span>
+        <button class="icon-btn menu-item" @click="menuAction(importImage)">
+          <Icon name="image" :size="16" /><span>导入图片</span>
         </button>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'snapshots'))">
+        <button class="icon-btn menu-item" @click="menuAction(importJSON)">
+          <Icon name="layers" :size="16" /><span>导入 JSON 工程（追加）</span>
+        </button>
+        <div class="toolbar-sep"></div>
+        <button class="icon-btn menu-item" @click="menuAction(saveFile)">
+          <Icon name="save" :size="16" /><span>另存为 .excalidraw</span>
+        </button>
+        <button class="icon-btn menu-item" @click="menuAction(exportPNG)">
+          <Icon name="download" :size="16" /><span>导出 PNG（2x）</span>
+        </button>
+        <button class="icon-btn menu-item" @click="menuAction(exportSVG)">
+          <Icon name="image" :size="16" /><span>导出 SVG</span>
+        </button>
+        <button class="icon-btn menu-item" @click="menuAction(copyShareLink)">
+          <Icon name="share" :size="16" /><span>复制分享链接</span>
+        </button>
+        <div class="toolbar-sep"></div>
+        <button class="icon-btn menu-item" @click="menuAction(clearCanvas)">
+          <Icon name="trash" :size="16" /><span>清空画布（可撤销）</span>
+        </button>
+        <button class="icon-btn menu-item" @click="menuAction(() => emit('dialog', 'snapshots'))">
           <Icon name="history" :size="16" /><span>版本快照</span>
         </button>
         <div class="toolbar-sep"></div>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'library'))">
+        <button class="icon-btn menu-item" @click="menuAction(() => emit('dialog', 'library'))">
           <Icon name="layers" :size="16" /><span>图形库</span>
         </button>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'help'))">
+        <button class="icon-btn menu-item" @click="menuAction(() => emit('dialog', 'help'))">
           <Icon name="keyboard" :size="16" /><span>快捷键</span>
         </button>
-        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'prefs'))">
+        <button class="icon-btn menu-item" @click="menuAction(() => emit('dialog', 'prefs'))">
           <Icon name="settings" :size="16" /><span>偏好设置</span>
         </button>
       </div>
@@ -116,5 +176,6 @@ function newDocument() {
       </button>
     </div>
   </header>
-  <div v-if="menuOpen" style="position: fixed; inset: 0; z-index: 35" @pointerdown="menuOpen = false"></div>
+  <!-- 遮罩必须在 .topbar（z-index:30）之下，否则会把菜单一起盖住 -->
+  <div v-if="menuOpen" style="position: fixed; inset: 0; z-index: 25" @pointerdown="menuOpen = false"></div>
 </template>

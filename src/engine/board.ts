@@ -11,6 +11,7 @@ import {
   newTextElement,
   newVersionNonce,
   normalizeLinearElement,
+  normalizeElement,
 } from './element'
 import { History, deepClone, snapshotOf } from './history'
 import type { ElementSnapshot } from './history'
@@ -300,7 +301,8 @@ export class Board {
   private notify() {
     if (this.notifyScheduled) return
     this.notifyScheduled = true
-    requestAnimationFrame(() => {
+    // 用微任务而不是 rAF：窗口被遮挡/后台时 rAF 会被节流，UI 会停在旧状态
+    queueMicrotask(() => {
       this.notifyScheduled = false
       for (const fn of this.listeners) fn()
     })
@@ -2813,6 +2815,42 @@ export class Board {
     }
   }
 
+  /** 导入 JSON 工程：把另一个 .excalidraw/.json 的元素追加进当前画布（ID 重映射，可撤销） */
+  async importFile() {
+    const files = await pickFile('.excalidraw,.json,application/json')
+    if (!files.length) return
+    try {
+      const text = await readFileAsText(files[0])
+      const parsed = parseDocumentText(text)
+      if (!parsed.elements.length) {
+        this.onRequestUI?.({ type: 'error', message: '这个文件里没有可导入的元素' })
+        return
+      }
+      const imported = parsed.elements.map((el) => normalizeElement({ ...deepClone(el), id: nanoid() }))
+      this.beginIx('导入 JSON 工程', imported.map((el) => el.id))
+      for (const [id, file] of Object.entries(parsed.files ?? {})) this.scene.files[id] = file
+      this.scene.addAll(imported)
+      this.selection = new Set(imported.map((el) => el.id))
+      this.commitIx()
+      this.zoomToSelection()
+      await this.flushAutosave()
+    } catch (err) {
+      this.onRequestUI?.({ type: 'error', message: `导入失败：${(err as Error).message}` })
+    }
+  }
+
+  /** 清空画布：一次性删除全部元素，计入历史（可撤销） */
+  clearCanvas() {
+    if (!this.scene.count()) return
+    const ids = this.scene.elements.map((el) => el.id)
+    this.beginIx('清空画布', ids)
+    this.scene.replaceAll([], this.scene.files)
+    this.clearSelection()
+    this.commitIx()
+    this.requestStaticRender()
+    void this.flushAutosave()
+  }
+
   async exportPNG(options: { scale: number; transparent: boolean; selectionOnly: boolean }) {
     const elements = options.selectionOnly ? this.getSelected() : this.scene.elements
     if (!elements.length) {
@@ -2872,6 +2910,12 @@ export class Board {
       await navigator.clipboard.writeText(link)
     } catch {
       /* 无剪贴板权限时返回链接由 UI 展示 */
+    }
+    // 同时把压缩串写进地址栏（replaceState 不触发 hashchange，不会把当前画布切成只读视图）
+    try {
+      window.history.replaceState(null, '', link.slice(link.indexOf('#')))
+    } catch {
+      window.location.hash = link.slice(link.indexOf('#'))
     }
     return link
   }

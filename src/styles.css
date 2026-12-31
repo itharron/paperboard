@@ -160,6 +160,23 @@ select {
   opacity: 0.95;
 }
 
+/* 粘滞工具开关：位于选择工具正上方，激活态同样是「底色 + 图标色」 */
+.sticky-btn {
+  color: var(--text-dim);
+}
+
+.sticky-btn.is-active {
+  background: var(--active);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+.sticky-btn:focus,
+.sticky-btn:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
 .kbd {
   display: inline-block;
   padding: 1px 5px;
@@ -265,6 +282,24 @@ select {
   height: 1px;
   background: var(--panel-border);
   margin: 4px 2px;
+}
+
+/* 主菜单下拉：面板本身必须能接住指针（.topbar 是 pointer-events:none） */
+.menu-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  pointer-events: auto;
+}
+
+.menu-pop .menu-item {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 /* ------------------------------- 样式面板 ------------------------------- */
