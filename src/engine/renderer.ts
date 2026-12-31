@@ -1,0 +1,533 @@
+import { elementCenter, sceneToScreen, themeColor, clamp } from './math'
+import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
+import type { SelectionFrame } from './handles'
+import { drawElementShape } from './shape'
+import type { BinaryFileData, Bounds, PbElement, Point, Theme, Viewport } from './types'
+import type { Scene } from './scene'
+
+const PAD = 12
+const CACHE_SCALES = [0.2, 0.3, 0.4, 0.5, 0.7, 1, 1.4, 2, 2.8, 4, 5.6, 8]
+const MAX_CACHE_ENTRIES = 2400
+const MAX_CANVAS_DIM = 4096
+
+export interface RenderConfig {
+  theme: Theme
+  /** 0 关闭 / 1 细点阵 / 2 大网格线 */
+  gridMode: number
+  background: string
+}
+
+export interface SnapLine {
+  orientation: 'v' | 'h'
+  position: number
+  from: number
+  to: number
+}
+
+export interface LaserTrail {
+  points: Point[]
+  color: string
+  alpha: number
+}
+
+export interface Overlay {
+  selectionFrame: SelectionFrame | null
+  showHandles: boolean
+  marquee: Bounds | null
+  snapLines: SnapLine[]
+  laser: LaserTrail[]
+  eraserPoint: { x: number; y: number; radius: number } | null
+  editingTextId: string | null
+  hoverBounds: Bounds | null
+}
+
+export function emptyOverlay(): Overlay {
+  return {
+    selectionFrame: null,
+    showHandles: false,
+    marquee: null,
+    snapLines: [],
+    laser: [],
+    eraserPoint: null,
+    editingTextId: null,
+    hoverBounds: null,
+  }
+}
+
+interface CacheEntry {
+  canvas: HTMLCanvasElement
+  key: string
+}
+
+function pickCacheScale(needed: number) {
+  for (const s of CACHE_SCALES) {
+    if (s >= needed) return s
+  }
+  return CACHE_SCALES[CACHE_SCALES.length - 1]
+}
+
+/**
+ * 双缓冲渲染：
+ * - 静止层：仅场景/视口变化时整层重绘（带元素级离屏缓存，重绘成本≈drawImage 次数）
+ * - 动态层：每帧只清空自己，画拖拽中的元素与选择框等覆盖物
+ */
+export class Renderer {
+  container: HTMLElement
+  staticCanvas: HTMLCanvasElement
+  dynamicCanvas: HTMLCanvasElement
+  private sctx: CanvasRenderingContext2D
+  private dctx: CanvasRenderingContext2D
+  dpr = 1
+  width = 1
+  height = 1
+
+  private cache = new Map<string, CacheEntry>()
+  private images = new Map<string, HTMLImageElement>()
+  private files: Record<string, BinaryFileData> = {}
+
+  onImageLoaded: ((fileId: string) => void) | null = null
+
+  /** 统计信息，便于性能自检 */
+  lastStaticStats = { visible: 0, drawn: 0, ms: 0 }
+
+  constructor(container: HTMLElement) {
+    this.container = container
+    this.staticCanvas = document.createElement('canvas')
+    this.dynamicCanvas = document.createElement('canvas')
+    for (const c of [this.staticCanvas, this.dynamicCanvas]) {
+      c.style.position = 'absolute'
+      c.style.inset = '0'
+      c.style.display = 'block'
+      c.style.touchAction = 'none'
+    }
+    container.appendChild(this.staticCanvas)
+    container.appendChild(this.dynamicCanvas)
+    this.sctx = this.staticCanvas.getContext('2d')!
+    this.dctx = this.dynamicCanvas.getContext('2d')!
+    this.resize()
+  }
+
+  setFiles(files: Record<string, BinaryFileData>) {
+    if (this.files !== files) {
+      this.files = files
+      this.images.clear()
+    }
+  }
+
+  resize() {
+    const rect = this.container.getBoundingClientRect()
+    this.width = Math.max(1, rect.width)
+    this.height = Math.max(1, rect.height)
+    this.dpr = clamp(window.devicePixelRatio || 1, 1, 3)
+    const w = Math.round(this.width * this.dpr)
+    const h = Math.round(this.height * this.dpr)
+    for (const c of [this.staticCanvas, this.dynamicCanvas]) {
+      if (c.width !== w || c.height !== h) {
+        c.width = w
+        c.height = h
+      }
+      c.style.width = `${this.width}px`
+      c.style.height = `${this.height}px`
+    }
+    this.cache.clear()
+  }
+
+  clearCache() {
+    this.cache.clear()
+  }
+
+  getImage = (fileId: string): HTMLImageElement | null => {
+    let img = this.images.get(fileId)
+    if (img) return img
+    const file = this.files[fileId]
+    if (!file || !file.dataURL) return null
+    img = new Image()
+    img.decoding = 'async'
+    img.onload = () => {
+      this.onImageLoaded?.(fileId)
+    }
+    img.src = file.dataURL
+    this.images.set(fileId, img)
+    return img
+  }
+
+  private viewSceneBounds(viewport: Viewport): Bounds {
+    const minX = -viewport.scrollX - 64
+    const minY = -viewport.scrollY - 64
+    const maxX = -viewport.scrollX + this.width / viewport.zoom + 64
+    const maxY = -viewport.scrollY + this.height / viewport.zoom + 64
+    return { minX, minY, maxX, maxY }
+  }
+
+  private applySceneTransform(ctx: CanvasRenderingContext2D, viewport: Viewport) {
+    const z = viewport.zoom * this.dpr
+    ctx.setTransform(z, 0, 0, z, viewport.scrollX * z, viewport.scrollY * z)
+  }
+
+  /* ------------------------------- 元素离屏缓存 ------------------------------ */
+
+  private getCacheEntry(el: PbElement, zoom: number, theme: Theme): HTMLCanvasElement | null {
+    const scale = this.effectiveScale(el, zoom * this.dpr)
+    const key = `${el.versionNonce}|${el.seed}|${scale.toFixed(3)}|${theme}|${el.type}`
+    const cached = this.cache.get(el.id)
+    if (cached && cached.key === key) return cached.canvas
+
+    if (el.type === 'image') {
+      const img = el.fileId ? this.getImage(el.fileId) : null
+      if (!img || !img.complete || img.naturalWidth === 0) return null
+    }
+
+    const w = Math.max(el.width, 1) + PAD * 2
+    const h = Math.max(el.height, 1) + PAD * 2
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.ceil(w * scale))
+    canvas.height = Math.max(1, Math.ceil(h * scale))
+    const ctx = canvas.getContext('2d')!
+    ctx.setTransform(scale, 0, 0, scale, PAD * scale, PAD * scale)
+    drawElementShape(
+      { canvas, ctx, theme, scale, getImage: this.getImage },
+      el,
+    )
+    if (this.cache.size > MAX_CACHE_ENTRIES) this.cache.clear()
+    this.cache.set(el.id, { canvas, key })
+    return canvas
+  }
+
+  private effectiveScale(el: PbElement, needed: number) {
+    const w = Math.max(el.width, 1) + PAD * 2
+    const h = Math.max(el.height, 1) + PAD * 2
+    let scale = pickCacheScale(needed)
+    const maxSide = Math.max(w, h)
+    if (maxSide * scale > MAX_CANVAS_DIM) scale = MAX_CANVAS_DIM / maxSide
+    return Math.max(scale, 0.05)
+  }
+
+  private drawElementCached(ctx: CanvasRenderingContext2D, el: PbElement, viewport: Viewport, theme: Theme) {
+    const [cx, cy] = elementCenter(el)
+    const halfW = el.width / 2 + PAD
+    const halfH = el.height / 2 + PAD
+    const cached = this.getCacheEntry(el, viewport.zoom, theme)
+    ctx.save()
+    ctx.translate(cx, cy)
+    if (el.angle) ctx.rotate(el.angle)
+    if (cached) {
+      ctx.drawImage(cached, -halfW, -halfH, halfW * 2, halfH * 2)
+    } else {
+      ctx.translate(-el.width / 2, -el.height / 2)
+      drawElementShape(
+        { canvas: ctx.canvas, ctx, theme, scale: viewport.zoom * this.dpr, getImage: this.getImage },
+        el,
+      )
+    }
+    ctx.restore()
+  }
+
+  /* --------------------------------- 网格 --------------------------------- */
+
+  private gridSpacing(gridMode: number) {
+    return gridMode === 1 ? 20 : 100
+  }
+
+  private drawGrid(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig) {
+    if (!config.gridMode) return
+    const spacing = this.gridSpacing(config.gridMode)
+    const step = spacing * viewport.zoom
+    if (step < 6) return
+    const color = themeColor('#ced4da', config.theme)
+    const originX = viewport.scrollX * viewport.zoom
+    const originY = viewport.scrollY * viewport.zoom
+    const firstX = originX % step
+    const firstY = originY % step
+    ctx.save()
+    if (config.gridMode === 1) {
+      // 细点阵
+      const cols = Math.ceil(this.width / step) + 1
+      const rows = Math.ceil(this.height / step) + 1
+      if (cols * rows > 60000) {
+        ctx.restore()
+        return
+      }
+      ctx.fillStyle = color
+      const size = viewport.zoom < 0.6 ? 1.6 : 1
+      for (let i = 0; i < cols; i++) {
+        const x = firstX + i * step
+        for (let j = 0; j < rows; j++) {
+          const y = firstY + j * step
+          ctx.fillRect(x, y, size, size)
+        }
+      }
+    } else {
+      // 大网格线
+      const ctx2 = ctx
+      ctx2.strokeStyle = color
+      ctx2.globalAlpha = 0.55
+      ctx2.lineWidth = 1
+      ctx2.beginPath()
+      const cols = Math.ceil(this.width / step) + 1
+      for (let i = 0; i < cols; i++) {
+        const x = Math.round(firstX + i * step) + 0.5
+        ctx2.moveTo(x, 0)
+        ctx2.lineTo(x, this.height)
+      }
+      const rows = Math.ceil(this.height / step) + 1
+      for (let j = 0; j < rows; j++) {
+        const y = Math.round(firstY + j * step) + 0.5
+        ctx2.moveTo(0, y)
+        ctx2.lineTo(this.width, y)
+      }
+      ctx2.stroke()
+    }
+    ctx.restore()
+  }
+
+  /* -------------------------------- 静止层 -------------------------------- */
+
+  renderStatic(
+    scene: Scene,
+    viewport: Viewport,
+    config: RenderConfig,
+    animatedIds: Set<string>,
+    hiddenId: string | null = null,
+  ) {
+    const t0 = performance.now()
+    const ctx = this.sctx
+    this.setFiles(scene.files)
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
+    ctx.fillStyle = config.background
+    ctx.fillRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
+
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    this.drawGrid(ctx, viewport, config)
+
+    this.applySceneTransform(ctx, viewport)
+    const viewBounds = this.viewSceneBounds(viewport)
+    const visible = scene.getElementsInBounds(viewBounds)
+    let drawn = 0
+
+    // 先画 frame 外壳，再画普通元素（frame 内元素裁剪）
+    const frames = new Map<string, PbElement>()
+    for (const el of visible) {
+      if (el.type === 'frame') frames.set(el.id, el)
+    }
+    for (const el of visible) {
+      if (el.type !== 'frame') continue
+      if (animatedIds.has(el.id) || el.id === hiddenId) continue
+      this.drawElementCached(ctx, el, viewport, config.theme)
+      drawn++
+    }
+    for (const el of visible) {
+      if (el.type === 'frame') continue
+      if (animatedIds.has(el.id) || el.id === hiddenId) continue
+      const frame = el.frameId ? frames.get(el.frameId) : undefined
+      if (frame) {
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(frame.x, frame.y, frame.width, frame.height)
+        ctx.clip()
+        this.drawElementCached(ctx, el, viewport, config.theme)
+        ctx.restore()
+      } else {
+        this.drawElementCached(ctx, el, viewport, config.theme)
+      }
+      drawn++
+    }
+    this.lastStaticStats = { visible: visible.length, drawn, ms: performance.now() - t0 }
+  }
+
+  /* -------------------------------- 动态层 -------------------------------- */
+
+  renderDynamic(
+    scene: Scene,
+    viewport: Viewport,
+    config: RenderConfig,
+    animatedIds: Set<string>,
+    overlay: Overlay,
+  ) {
+    const ctx = this.dctx
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, this.dynamicCanvas.width, this.dynamicCanvas.height)
+
+    if (animatedIds.size) {
+      this.applySceneTransform(ctx, viewport)
+      const animated: PbElement[] = []
+      for (const id of animatedIds) {
+        const el = scene.get(id)
+        if (el) animated.push(el)
+      }
+      // 保持 z 序
+      animated.sort((a, b) => scene.elements.indexOf(a) - scene.elements.indexOf(b))
+      for (const el of animated) {
+        if (el.id === overlay.editingTextId) continue
+        const frame = el.frameId ? scene.get(el.frameId) : undefined
+        if (frame) {
+          ctx.save()
+          ctx.beginPath()
+          ctx.rect(frame.x, frame.y, frame.width, frame.height)
+          ctx.clip()
+          this.drawElementCached(ctx, el, viewport, config.theme)
+          ctx.restore()
+        } else {
+          this.drawElementCached(ctx, el, viewport, config.theme)
+        }
+      }
+    }
+
+    // 覆盖物统一用屏幕坐标
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
+    this.drawOverlay(ctx, viewport, config, overlay)
+  }
+
+  private toScreen(p: { x: number; y: number }, viewport: Viewport) {
+    const [x, y] = sceneToScreen(p.x, p.y, viewport.scrollX, viewport.scrollY, viewport.zoom)
+    return { x, y }
+  }
+
+  private drawOverlay(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig, overlay: Overlay) {
+    const accent = themeColor('#6965db', config.theme)
+
+    // 吸附参考线
+    if (overlay.snapLines.length) {
+      ctx.save()
+      ctx.strokeStyle = themeColor('#e64980', config.theme)
+      ctx.lineWidth = 1
+      ctx.setLineDash([4, 4])
+      ctx.beginPath()
+      for (const line of overlay.snapLines) {
+        if (line.orientation === 'v') {
+          const [x] = sceneToScreen(line.position, 0, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          const [, y1] = sceneToScreen(0, line.from, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          const [, y2] = sceneToScreen(0, line.to, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          ctx.moveTo(Math.round(x) + 0.5, y1)
+          ctx.lineTo(Math.round(x) + 0.5, y2)
+        } else {
+          const [, y] = sceneToScreen(0, line.position, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          const [x1] = sceneToScreen(line.from, 0, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          const [x2] = sceneToScreen(line.to, 0, viewport.scrollX, viewport.scrollY, viewport.zoom)
+          ctx.moveTo(x1, Math.round(y) + 0.5)
+          ctx.lineTo(x2, Math.round(y) + 0.5)
+        }
+      }
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // 悬停包围盒
+    if (overlay.hoverBounds) {
+      const b = overlay.hoverBounds
+      const p1 = this.toScreen({ x: b.minX, y: b.minY }, viewport)
+      const p2 = this.toScreen({ x: b.maxX, y: b.maxY }, viewport)
+      ctx.save()
+      ctx.strokeStyle = accent
+      ctx.globalAlpha = 0.4
+      ctx.lineWidth = 1
+      ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y)
+      ctx.restore()
+    }
+
+    // 框选
+    if (overlay.marquee) {
+      const b = overlay.marquee
+      const p1 = this.toScreen({ x: b.minX, y: b.minY }, viewport)
+      const p2 = this.toScreen({ x: b.maxX, y: b.maxY }, viewport)
+      ctx.save()
+      ctx.fillStyle = themeColor('#a5d8ff', config.theme)
+      ctx.globalAlpha = 0.18
+      ctx.fillRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y)
+      ctx.globalAlpha = 1
+      ctx.strokeStyle = accent
+      ctx.lineWidth = 1
+      ctx.strokeRect(p1.x + 0.5, p1.y + 0.5, p2.x - p1.x, p2.y - p1.y)
+      ctx.restore()
+    }
+
+    // 选择框与控制点
+    const frame = overlay.selectionFrame
+    if (frame) {
+      const center = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }
+      const corners = [
+        { x: frame.x, y: frame.y },
+        { x: frame.x + frame.width, y: frame.y },
+        { x: frame.x + frame.width, y: frame.y + frame.height },
+        { x: frame.x, y: frame.y + frame.height },
+      ].map((p) => {
+        const rad = frame.angle
+        const cos = Math.cos(rad)
+        const sin = Math.sin(rad)
+        const dx = p.x - center.x
+        const dy = p.y - center.y
+        return this.toScreen({ x: center.x + dx * cos - dy * sin, y: center.y + dx * sin + dy * cos }, viewport)
+      })
+      ctx.save()
+      ctx.strokeStyle = accent
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(corners[0].x, corners[0].y)
+      for (let i = 1; i < corners.length; i++) ctx.lineTo(corners[i].x, corners[i].y)
+      ctx.closePath()
+      ctx.stroke()
+
+      if (overlay.showHandles) {
+        const handles = getHandleScreenPositions(frame, viewport)
+        // 旋转柄连线
+        ctx.beginPath()
+        ctx.moveTo(handles.n.x, handles.n.y)
+        ctx.lineTo(handles.rotation.x, handles.rotation.y)
+        ctx.stroke()
+        const half = HANDLE_SIZE / 2
+        for (const key of Object.keys(handles) as (keyof typeof handles)[]) {
+          const p = handles[key]
+          if (key === 'rotation') {
+            ctx.beginPath()
+            ctx.fillStyle = config.theme === 'dark' ? '#121212' : '#ffffff'
+            ctx.arc(p.x, p.y, half + 1, 0, Math.PI * 2)
+            ctx.fill()
+            ctx.stroke()
+          } else {
+            ctx.fillStyle = config.theme === 'dark' ? '#121212' : '#ffffff'
+            ctx.fillRect(p.x - half, p.y - half, HANDLE_SIZE, HANDLE_SIZE)
+            ctx.strokeRect(p.x - half, p.y - half, HANDLE_SIZE, HANDLE_SIZE)
+          }
+        }
+      }
+      ctx.restore()
+    }
+
+    // 橡皮光标
+    if (overlay.eraserPoint) {
+      const p = this.toScreen(overlay.eraserPoint, viewport)
+      ctx.save()
+      ctx.strokeStyle = themeColor('#868e96', config.theme)
+      ctx.setLineDash([3, 3])
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, overlay.eraserPoint.radius * viewport.zoom, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // 激光笔
+    for (const trail of overlay.laser) {
+      if (trail.points.length < 2) continue
+      ctx.save()
+      ctx.globalAlpha = trail.alpha
+      ctx.strokeStyle = trail.color
+      ctx.lineWidth = 3
+      ctx.lineCap = 'round'
+      ctx.lineJoin = 'round'
+      ctx.beginPath()
+      const first = this.toScreen({ x: trail.points[0][0], y: trail.points[0][1] }, viewport)
+      ctx.moveTo(first.x, first.y)
+      for (let i = 1; i < trail.points.length; i++) {
+        const p = this.toScreen({ x: trail.points[i][0], y: trail.points[i][1] }, viewport)
+        ctx.lineTo(p.x, p.y)
+      }
+      ctx.stroke()
+      ctx.restore()
+    }
+  }
+
+  /** 屏幕坐标（CSS 像素） */
+  screenToCanvasPx(x: number, y: number) {
+    return { x: x * this.dpr, y: y * this.dpr }
+  }
+}

@@ -1,0 +1,104 @@
+<script setup lang="ts">
+import { computed, inject, ref } from 'vue'
+import Icon from './Icon.vue'
+import { BOARD_KEY, SNAP_KEY } from './context'
+
+const boardRef = inject(BOARD_KEY)!
+const snap = inject(SNAP_KEY)!
+const menuOpen = ref(false)
+
+const emit = defineEmits<{
+  dialog: [name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'command']
+  theme: []
+}>()
+
+const theme = computed(() => snap.value?.theme ?? 'light')
+const gridMode = computed(() => snap.value?.gridMode ?? 1)
+const readOnly = computed(() => snap.value?.readOnly ?? false)
+const savedLabel = computed(() => {
+  const ts = snap.value?.savedAt
+  if (!ts) return '未保存'
+  const d = new Date(ts)
+  return `已保存 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+})
+
+function menuAction(fn: () => void) {
+  menuOpen.value = false
+  fn()
+}
+
+function newDocument() {
+  if ((snap.value?.elementCount ?? 0) > 0 && !window.confirm('新建会清空当前画布（本地缓存也会被覆盖），继续？')) return
+  boardRef.value?.newDocument()
+  void boardRef.value?.flushAutosave()
+}
+</script>
+
+<template>
+  <header class="topbar">
+    <div style="display: flex; align-items: center; gap: 8px">
+      <div class="brand panel">
+        <div class="brand-mark">P</div>
+        <div style="display: flex; flex-direction: column; line-height: 1.15">
+          <span class="brand-title">Paperboard</span>
+          <span style="font-size: 10px; color: var(--text-dim)">{{ savedLabel }}</span>
+        </div>
+        <div class="divider-v"></div>
+        <button class="icon-btn" title="菜单" @click="menuOpen = !menuOpen">
+          <Icon name="more" :size="18" :stroke-width="2.2" />
+        </button>
+      </div>
+
+      <div v-if="menuOpen" class="panel" style="position: absolute; top: 52px; left: 0; width: 210px; padding: 6px; z-index: 40">
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(newDocument)">
+          <Icon name="newFile" :size="16" /><span>新建画布</span>
+        </button>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => boardRef?.openFile())">
+          <Icon name="folder" :size="16" /><span>打开 .excalidraw</span>
+        </button>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => boardRef?.saveFile())">
+          <Icon name="save" :size="16" /><span>保存文件</span>
+        </button>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'snapshots'))">
+          <Icon name="history" :size="16" /><span>版本快照</span>
+        </button>
+        <div class="toolbar-sep"></div>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'library'))">
+          <Icon name="layers" :size="16" /><span>图形库</span>
+        </button>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'help'))">
+          <Icon name="keyboard" :size="16" /><span>快捷键</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-right panel">
+      <button class="icon-btn" title="命令面板 — Ctrl+K" @click="emit('dialog', 'command')">
+        <Icon name="search" :size="18" />
+      </button>
+      <button class="icon-btn" title="图形库" @click="emit('dialog', 'library')">
+        <Icon name="layers" :size="18" />
+      </button>
+      <div class="divider-v"></div>
+      <button
+        class="icon-btn"
+        :title="`网格背景：${['关闭', '细点阵', '大网格'][gridMode]}`"
+        :class="{ 'is-active': gridMode > 0 }"
+        @click="boardRef?.cycleGridMode()"
+      >
+        <Icon name="grid" :size="18" />
+      </button>
+      <button class="icon-btn" :title="theme === 'dark' ? '切换到浅色' : '切换到深色'" @click="emit('theme')">
+        <Icon :name="theme === 'dark' ? 'sun' : 'moon'" :size="18" />
+      </button>
+      <div class="divider-v"></div>
+      <button class="icon-btn" title="导出图片 — Ctrl+Shift+E" @click="emit('dialog', 'export')">
+        <Icon name="download" :size="18" />
+      </button>
+      <button class="icon-btn" title="只读分享链接" :disabled="readOnly" @click="emit('dialog', 'share')">
+        <Icon name="share" :size="18" />
+      </button>
+    </div>
+  </header>
+  <div v-if="menuOpen" style="position: fixed; inset: 0; z-index: 35" @pointerdown="menuOpen = false"></div>
+</template>

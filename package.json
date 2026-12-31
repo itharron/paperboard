@@ -1,0 +1,25 @@
+{
+  "name": "paperboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "手绘风无限画布白板（网页版）",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "idb-keyval": "^6.2.1",
+    "lz-string": "^1.5.0",
+    "roughjs": "^4.6.6",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.3",
+    "vite": "^6.0.11",
+    "vue-tsc": "^2.2.0"
+  }
+}

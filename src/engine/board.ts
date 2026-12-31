@@ -1,0 +1,2574 @@
+import {
+  DEFAULT_STYLE,
+  appendLinearPoint,
+  applyTextLayout,
+  duplicateElement,
+  newElement,
+  newFreedrawElement,
+  newFrameElement,
+  newImageElement,
+  newLinearElement,
+  newTextElement,
+  newVersionNonce,
+  normalizeLinearElement,
+} from './element'
+import { History, deepClone, snapshotOf } from './history'
+import type { ElementSnapshot } from './history'
+import { getElementAtPosition, getElementsAtPosition, hitTestElement } from './hitTest'
+import { Scene } from './scene'
+import { Renderer, emptyOverlay } from './renderer'
+import type { Overlay, RenderConfig, SnapLine } from './renderer'
+import {
+  boundsContainPoint,
+  clamp,
+  elementCenter,
+  getElementBounds,
+  mergeBounds,
+  nanoid,
+  sceneToScreen,
+  screenToScene,
+  themeColor,
+  randomSeed,
+} from './math'
+import {
+  getSelectionFrame,
+  hitTestHandle,
+  resizedFrame,
+  sceneToFrameLocal,
+  frameLocalToScene,
+  snapAngle,
+  type HandleType,
+  type SelectionFrame,
+} from './handles'
+import { computeSnapping } from './snapping'
+import {
+  detachArrowsFrom,
+  findBindingCandidate,
+  tryBindArrowEndpoint,
+  updateArrowFromBindings,
+} from './binding'
+import {
+  buildShareHash,
+  documentToJSON,
+  parseDocument,
+  parseDocumentText,
+  parseShareHash,
+  sceneToDocument,
+} from './serialize'
+import type { ParsedDocument } from './serialize'
+import { exportPNGBlob, exportSVGString } from './export'
+import {
+  downloadBlob,
+  downloadText,
+  pickFile,
+  readFileAsDataURL,
+  readFileAsText,
+  timestampForFilename,
+} from './io'
+import {
+  getSnapshot,
+  listSnapshots,
+  loadCurrent,
+  maybeSaveSnapshot,
+  saveCurrent,
+  saveSnapshotNow,
+  type SnapshotMeta,
+} from './storage'
+import { TextEditor } from './textEditor'
+import { createBuiltinLibrary, parseLibraryFile, serializeLibrary, type LibraryItem } from './library'
+import type { AppStateDoc, Bounds, ElementStyle, PbElement, Point, Theme, Viewport } from './types'
+
+export type Tool =
+  | 'selection'
+  | 'hand'
+  | 'rectangle'
+  | 'ellipse'
+  | 'diamond'
+  | 'arrow'
+  | 'line'
+  | 'freedraw'
+  | 'text'
+  | 'eraser'
+  | 'laser'
+  | 'frame'
+  | 'image'
+
+export type EraserMode = 'element' | 'stroke'
+
+export type UIRequestType =
+  | 'commandPalette'
+  | 'export'
+  | 'share'
+  | 'openFile'
+  | 'help'
+  | 'library'
+  | 'snapshots'
+  | 'error'
+
+export interface UIRequest {
+  type: UIRequestType
+  message?: string
+}
+
+export interface BoardSnapshot {
+  tool: Tool
+  selection: string[]
+  selectedCount: number
+  style: ElementStyle
+  zoom: number
+  theme: Theme
+  gridMode: number
+  canUndo: boolean
+  canRedo: boolean
+  undoLabel: string
+  redoLabel: string
+  editing: boolean
+  readOnly: boolean
+  elementCount: number
+  snapEnabled: boolean
+  eraserMode: EraserMode
+  hasSelection: boolean
+  onlyTextSelected: boolean
+  hasTextSelected: boolean
+  selectionStyle: ElementStyle | null
+  lockedSelected: boolean
+  stats: { visible: number; drawn: number; ms: number }
+  savedAt: number | null
+}
+
+type Interaction =
+  | { kind: 'pan'; startScreen: Point; startScroll: { scrollX: number; scrollY: number } }
+  | {
+      kind: 'drag'
+      start: Point
+      originals: PbElement[]
+      startBounds: Bounds
+      moved: boolean
+    }
+  | {
+      kind: 'resize'
+      handle: Exclude<HandleType, 'rotation'>
+      frame: SelectionFrame
+      originals: PbElement[]
+    }
+  | {
+      kind: 'rotate'
+      center: Point
+      startPointerAngle: number
+      originals: PbElement[]
+      frame: SelectionFrame
+    }
+  | { kind: 'create'; element: PbElement; start: Point; style: ElementStyle }
+  | { kind: 'marquee'; start: Point; current: Point; base: string[] }
+  | { kind: 'erase'; last: Point; ids: Set<string>; before: ElementSnapshot[] }
+  | { kind: 'laser'; trail: { points: Point[]; color: string; alpha: number } }
+
+const GRID_MODES = [0, 1, 2]
+const MIN_ZOOM = 0.1
+const MAX_ZOOM = 30
+
+export class Board {
+  container: HTMLElement
+  scene = new Scene()
+  history = new History()
+  renderer: Renderer
+
+  viewport: Viewport = { scrollX: 0, scrollY: 0, zoom: 1 }
+  tool: Tool = 'selection'
+  previousTool: Tool = 'selection'
+  selection = new Set<string>()
+  style: ElementStyle = { ...DEFAULT_STYLE }
+  theme: Theme = 'light'
+  gridMode = 1
+  readOnly = false
+  snapEnabled = true
+  eraserMode: EraserMode = 'element'
+  library: LibraryItem[] = []
+  laserTrails: { points: Point[]; color: string; alpha: number }[] = []
+
+  editingTextId: string | null = null
+  private editingFixedWidth = false
+  private textEditBefore: ElementSnapshot | null = null
+  private textEditor: TextEditor
+
+  overlay: Overlay = emptyOverlay()
+  animatedIds = new Set<string>()
+  private interaction: Interaction | null = null
+  private pendingLinearId: string | null = null
+  private spaceDown = false
+  private pointerScreen: Point = [0, 0]
+  private lastPointerScene: Point = [0, 0]
+  private hoverId: string | null = null
+
+  private needsStatic = true
+  private rafId = 0
+  private notifyScheduled = false
+  private listeners = new Set<() => void>()
+  private autosaveTimer: number | null = null
+  private lastSavedAt: number | null = null
+  private clipboard: PbElement[] = []
+
+  onRequestUI: ((req: UIRequest) => void) | null = null
+
+  private ix: {
+    label: string
+    beforeIds: string[]
+    before: ElementSnapshot[]
+    selectionBefore: string[]
+  } | null = null
+
+  constructor(container: HTMLElement) {
+    this.container = container
+    this.renderer = new Renderer(container)
+    this.library = createBuiltinLibrary()
+    this.renderer.onImageLoaded = () => {
+      this.renderer.clearCache()
+      this.requestStaticRender()
+    }
+    this.textEditor = new TextEditor(container, {
+      onInput: (text) => this.updateEditingText(text),
+      onCommit: () => this.commitTextEditing(),
+      onCancel: () => this.commitTextEditing(),
+    })
+    this.history.onChange = () => this.notify()
+    this.attachEvents()
+    this.updateCursor()
+    this.requestStaticRender()
+  }
+
+  destroy() {
+    this.detachEvents()
+    if (this.rafId) cancelAnimationFrame(this.rafId)
+    if (this.autosaveTimer) window.clearTimeout(this.autosaveTimer)
+    this.listeners.clear()
+    this.container.innerHTML = ''
+  }
+
+  /* ------------------------------- 状态订阅 ------------------------------- */
+
+  subscribe(fn: () => void) {
+    this.listeners.add(fn)
+    fn()
+    return () => {
+      this.listeners.delete(fn)
+    }
+  }
+
+  private notify() {
+    if (this.notifyScheduled) return
+    this.notifyScheduled = true
+    requestAnimationFrame(() => {
+      this.notifyScheduled = false
+      for (const fn of this.listeners) fn()
+    })
+  }
+
+  snapshot(): BoardSnapshot {
+    const selected = this.getSelected()
+    return {
+      tool: this.tool,
+      selection: [...this.selection],
+      selectedCount: this.selection.size,
+      style: { ...this.style },
+      zoom: this.viewport.zoom,
+      theme: this.theme,
+      gridMode: this.gridMode,
+      canUndo: this.history.canUndo,
+      canRedo: this.history.canRedo,
+      undoLabel: this.history.undoLabel,
+      redoLabel: this.history.redoLabel,
+      editing: !!this.editingTextId,
+      readOnly: this.readOnly,
+      elementCount: this.scene.count(),
+      snapEnabled: this.snapEnabled,
+      eraserMode: this.eraserMode,
+      hasSelection: selected.length > 0,
+      onlyTextSelected: selected.length > 0 && selected.every((el) => el.type === 'text'),
+      hasTextSelected: selected.some((el) => el.type === 'text'),
+      selectionStyle: selected.length ? this.styleOfElement(selected[selected.length - 1]) : null,
+      lockedSelected: selected.length > 0 && selected.every((el) => el.locked),
+      stats: { ...this.renderer.lastStaticStats },
+      savedAt: this.lastSavedAt,
+    }
+  }
+
+  /* -------------------------------- 渲染循环 ------------------------------- */
+
+  private config(): RenderConfig {
+    return {
+      theme: this.theme,
+      gridMode: this.gridMode,
+      background: themeColor('#ffffff', this.theme),
+    }
+  }
+
+  requestStaticRender() {
+    this.needsStatic = true
+    this.scheduleFrame()
+  }
+
+  requestRender() {
+    this.scheduleFrame()
+  }
+
+  private scheduleFrame() {
+    if (this.rafId) return
+    this.rafId = requestAnimationFrame(this.frame)
+  }
+
+  private frame = () => {
+    this.rafId = 0
+    if (this.editingTextId) this.animatedIds.add(this.editingTextId)
+    const overlay = this.buildOverlay()
+    const config = this.config()
+    if (this.needsStatic) {
+      this.needsStatic = false
+      this.renderer.renderStatic(this.scene, this.viewport, config, this.animatedIds, this.editingTextId)
+      this.notify()
+    }
+    this.renderer.renderDynamic(this.scene, this.viewport, config, this.animatedIds, overlay)
+    if (this.laserTrails.length || this.interaction) this.scheduleFrame()
+  }
+
+  private buildOverlay(): Overlay {
+    const overlay = this.overlay
+    const selected = this.getSelected()
+    overlay.selectionFrame = selected.length ? getSelectionFrame(selected) : null
+    overlay.showHandles =
+      !!selected.length && this.tool === 'selection' && !this.readOnly && !this.editingTextId
+    overlay.editingTextId = this.editingTextId
+    overlay.hoverBounds =
+      this.hoverId && !this.selection.has(this.hoverId)
+        ? (() => {
+            const el = this.scene.get(this.hoverId!)
+            return el ? getElementBounds(el, 2) : null
+          })()
+        : null
+    overlay.marquee =
+      this.interaction?.kind === 'marquee'
+        ? {
+            minX: Math.min(this.interaction.start[0], this.interaction.current[0]),
+            minY: Math.min(this.interaction.start[1], this.interaction.current[1]),
+            maxX: Math.max(this.interaction.start[0], this.interaction.current[0]),
+            maxY: Math.max(this.interaction.start[1], this.interaction.current[1]),
+          }
+        : null
+    overlay.laser = this.laserTrails
+    overlay.eraserPoint =
+      this.tool === 'eraser' && !this.readOnly
+        ? { x: this.lastPointerScene[0], y: this.lastPointerScene[1], radius: 10 }
+        : null
+    return overlay
+  }
+
+  /* -------------------------------- 坐标换算 ------------------------------- */
+
+  private screenFromEvent(e: PointerEvent | MouseEvent | WheelEvent): Point {
+    const rect = this.container.getBoundingClientRect()
+    return [e.clientX - rect.left, e.clientY - rect.top]
+  }
+
+  toScene(sx: number, sy: number): Point {
+    return screenToScene(sx, sy, this.viewport.scrollX, this.viewport.scrollY, this.viewport.zoom)
+  }
+
+  toScreen(x: number, y: number): Point {
+    return sceneToScreen(x, y, this.viewport.scrollX, this.viewport.scrollY, this.viewport.zoom)
+  }
+
+  viewportCenterScene(): Point {
+    return this.toScene(this.renderer.width / 2, this.renderer.height / 2)
+  }
+
+  setViewport(v: Partial<Viewport>) {
+    if (v.scrollX != null) this.viewport.scrollX = v.scrollX
+    if (v.scrollY != null) this.viewport.scrollY = v.scrollY
+    if (v.zoom != null) this.viewport.zoom = clamp(v.zoom, MIN_ZOOM, MAX_ZOOM)
+    this.requestStaticRender()
+    this.syncTextEditor()
+    this.notify()
+  }
+
+  zoomAt(screenX: number, screenY: number, newZoom: number) {
+    const z = clamp(newZoom, MIN_ZOOM, MAX_ZOOM)
+    const [sceneX, sceneY] = this.toScene(screenX, screenY)
+    this.viewport.zoom = z
+    this.viewport.scrollX = screenX / z - sceneX
+    this.viewport.scrollY = screenY / z - sceneY
+    this.requestStaticRender()
+    this.syncTextEditor()
+    this.notify()
+  }
+
+  zoomIn() {
+    this.zoomAt(this.renderer.width / 2, this.renderer.height / 2, this.viewport.zoom * 1.2)
+  }
+
+  zoomOut() {
+    this.zoomAt(this.renderer.width / 2, this.renderer.height / 2, this.viewport.zoom / 1.2)
+  }
+
+  resetZoom() {
+    this.zoomAt(this.renderer.width / 2, this.renderer.height / 2, 1)
+  }
+
+  zoomToFit(padding = 64) {
+    const bounds = this.scene.getBounds()
+    if (!bounds) {
+      this.setViewport({ scrollX: 0, scrollY: 0, zoom: 1 })
+      return
+    }
+    this.fitBounds(bounds, padding)
+  }
+
+  zoomToSelection(padding = 80) {
+    const selected = this.getSelected()
+    if (!selected.length) {
+      this.zoomToFit()
+      return
+    }
+    let b: Bounds | null = null
+    for (const el of selected) b = mergeBounds(b, getElementBounds(el))
+    if (b) this.fitBounds(b, padding)
+  }
+
+  private fitBounds(bounds: Bounds, padding: number) {
+    const w = bounds.maxX - bounds.minX
+    const h = bounds.maxY - bounds.minY
+    const availW = Math.max(this.renderer.width - padding * 2, 40)
+    const availH = Math.max(this.renderer.height - padding * 2, 40)
+    const zoom = clamp(Math.min(availW / Math.max(w, 1), availH / Math.max(h, 1)), MIN_ZOOM, 1)
+    const centerX = (bounds.minX + bounds.maxX) / 2
+    const centerY = (bounds.minY + bounds.maxY) / 2
+    this.viewport.zoom = zoom
+    this.viewport.scrollX = this.renderer.width / 2 / zoom - centerX
+    this.viewport.scrollY = this.renderer.height / 2 / zoom - centerY
+    this.requestStaticRender()
+    this.notify()
+  }
+
+  resizeCanvas() {
+    this.renderer.resize()
+    this.requestStaticRender()
+    this.syncTextEditor()
+  }
+
+  /* --------------------------------- 选择 --------------------------------- */
+
+  getSelected(): PbElement[] {
+    return this.scene.getManyOrdered(this.selection)
+  }
+
+  private styleOfElement(el: PbElement): ElementStyle {
+    return {
+      strokeColor: el.strokeColor,
+      backgroundColor: el.backgroundColor,
+      fillStyle: el.fillStyle,
+      strokeStyle: el.strokeStyle,
+      strokeWidth: el.strokeWidth,
+      roughness: el.roughness,
+      opacity: el.opacity,
+      fontSize: el.fontSize,
+      fontFamily: el.fontFamily,
+      textAlign: el.textAlign,
+      roundness: el.roundness ?? null,
+    }
+  }
+
+  setSelection(ids: string[]) {
+    this.selection = new Set(ids.filter((id) => this.scene.has(id)))
+    this.notify()
+    this.requestRender()
+  }
+
+  clearSelection() {
+    if (!this.selection.size) return
+    this.selection.clear()
+    this.notify()
+    this.requestRender()
+  }
+
+  selectAll() {
+    this.setSelection(this.scene.elements.filter((el) => !el.type || true).map((el) => el.id))
+  }
+
+  private expandGroupIds(elementId: string): string[] {
+    const el = this.scene.get(elementId)
+    if (!el || !el.groupIds.length) return [elementId]
+    const groupSet = new Set(el.groupIds)
+    return this.scene.elements.filter((e) => e.groupIds.some((g) => groupSet.has(g))).map((e) => e.id)
+  }
+
+  /* --------------------------------- 工具 --------------------------------- */
+
+  setTool(tool: Tool) {
+    if (this.readOnly) return
+    this.commitTextEditing()
+    this.finishPendingLinear(true)
+    if (tool !== 'selection') this.previousTool = this.tool
+    this.tool = tool
+    this.overlay.snapLines = []
+    this.updateCursor()
+    this.requestRender()
+    this.notify()
+  }
+
+  setTheme(theme: Theme) {
+    this.theme = theme
+    this.renderer.clearCache()
+    this.requestStaticRender()
+    this.syncTextEditor()
+    this.notify()
+  }
+
+  setGridMode(mode: number) {
+    this.gridMode = clamp(mode, 0, 2)
+    this.requestStaticRender()
+    this.notify()
+  }
+
+  cycleGridMode() {
+    const idx = GRID_MODES.indexOf(this.gridMode)
+    this.setGridMode(GRID_MODES[(idx + 1) % GRID_MODES.length])
+  }
+
+  setSnapEnabled(v: boolean) {
+    this.snapEnabled = v
+    this.notify()
+  }
+
+  setEraserMode(mode: EraserMode) {
+    this.eraserMode = mode
+    this.notify()
+  }
+
+  setReadOnly(v: boolean) {
+    this.readOnly = v
+    this.tool = 'selection'
+    this.updateCursor()
+    this.notify()
+  }
+
+  private updateCursor() {
+    const cursor = this.readOnly
+      ? 'grab'
+      : this.spaceDown || this.tool === 'hand'
+        ? 'grab'
+        : this.tool === 'selection'
+          ? 'default'
+          : this.tool === 'text'
+            ? 'text'
+            : this.tool === 'eraser'
+              ? 'cell'
+              : 'crosshair'
+    this.container.style.cursor = cursor
+  }
+
+  /* -------------------------------- 历史 ---------------------------------- */
+
+  private beginIx(label: string, ids: string[]) {
+    this.ix = {
+      label,
+      beforeIds: ids,
+      before: snapshotOf(this.scene.elements, ids),
+      selectionBefore: [...this.selection],
+    }
+  }
+
+  private commitIx(extraIds: string[] = []) {
+    if (!this.ix) return
+    const ids = [...new Set([...this.ix.beforeIds, ...extraIds])]
+    const after = snapshotOf(this.scene.elements, ids)
+    this.history.push({
+      label: this.ix.label,
+      before: this.ix.before,
+      after,
+      selectionBefore: this.ix.selectionBefore,
+      selectionAfter: [...this.selection],
+    })
+    this.ix = null
+    this.afterChange()
+  }
+
+  private change(label: string, ids: string[], fn: () => void, coalesceKey?: string) {
+    const before = snapshotOf(this.scene.elements, ids)
+    const selectionBefore = [...this.selection]
+    fn()
+    this.scene.touch()
+    const after = snapshotOf(this.scene.elements, ids)
+    this.history.push({
+      label,
+      before,
+      after,
+      selectionBefore,
+      selectionAfter: [...this.selection],
+      coalesceKey,
+    })
+    this.afterChange()
+  }
+
+  private applyHistorySnapshots(snaps: ElementSnapshot[], otherSide: ElementSnapshot[]) {
+    const allIds = new Set([...snaps.map((s) => s.element.id), ...otherSide.map((s) => s.element.id)])
+    const keep = new Map(snaps.map((s) => [s.element.id, s]))
+    this.scene.elements = this.scene.elements.filter((el) => !allIds.has(el.id) || keep.has(el.id))
+    for (const snap of snaps) {
+      const index = this.scene.elements.findIndex((el) => el.id === snap.element.id)
+      const element = deepClone(snap.element)
+      if (index >= 0) this.scene.elements[index] = element
+      else {
+        const at = Math.min(snap.index, this.scene.elements.length)
+        this.scene.elements.splice(at, 0, element)
+      }
+    }
+    this.scene.reindex()
+    // 绑定箭头跟随
+    for (const el of this.scene.elements) {
+      if (el.type === 'arrow' || el.type === 'line') updateArrowFromBindings(el, this.scene)
+    }
+    this.scene.touch()
+  }
+
+  undo() {
+    this.commitTextEditing()
+    this.finishPendingLinear(true)
+    const entry = this.history.undo()
+    if (!entry) return
+    this.applyHistorySnapshots(entry.before, entry.after)
+    this.selection = new Set(entry.selectionBefore.filter((id) => this.scene.has(id)))
+    this.afterChange()
+  }
+
+  redo() {
+    this.commitTextEditing()
+    const entry = this.history.redo()
+    if (!entry) return
+    this.applyHistorySnapshots(entry.after, entry.before)
+    this.selection = new Set(entry.selectionAfter.filter((id) => this.scene.has(id)))
+    this.afterChange()
+  }
+
+  private afterChange() {
+    this.requestStaticRender()
+    this.notify()
+    this.scheduleAutosave()
+    this.syncTextEditor()
+  }
+
+  /* -------------------------------- 元素操作 ------------------------------- */
+
+  deleteSelection() {
+    if (this.readOnly) return
+    const ids = [...this.selection]
+    if (!ids.length) return
+    this.change('删除', ids, () => {
+      detachArrowsFrom(this.scene.elements, new Set(ids))
+      this.scene.remove(ids)
+      if (this.editingTextId && ids.includes(this.editingTextId)) this.closeTextEditor()
+    })
+    this.selection.clear()
+    this.notify()
+  }
+
+  private duplicateElements(ids: string[], offsetX = 12, offsetY = 12): string[] {
+    const source = this.scene.getManyOrdered(ids)
+    const idMap = new Map<string, string>()
+    const groupMap = new Map<string, string>()
+    const copies: PbElement[] = []
+    for (const el of source) {
+      const copy = duplicateElement(el, offsetX, offsetY)
+      idMap.set(el.id, copy.id)
+      copy.groupIds = el.groupIds.map((g) => {
+        if (!groupMap.has(g)) groupMap.set(g, nanoid('grp-'))
+        return groupMap.get(g)!
+      })
+      copies.push(copy)
+    }
+    // 修正副本内部绑定
+    for (const copy of copies) {
+      if (copy.startBinding && idMap.has(copy.startBinding.elementId)) {
+        copy.startBinding = { ...copy.startBinding, elementId: idMap.get(copy.startBinding.elementId)! }
+      } else if (copy.startBinding) {
+        copy.startBinding = null
+      }
+      if (copy.endBinding && idMap.has(copy.endBinding.elementId)) {
+        copy.endBinding = { ...copy.endBinding, elementId: idMap.get(copy.endBinding.elementId)! }
+      } else if (copy.endBinding) {
+        copy.endBinding = null
+      }
+      if (copy.frameId) copy.frameId = idMap.get(copy.frameId) ?? copy.frameId
+    }
+    for (const copy of copies) {
+      const target = copy.startBinding ? copies.find((c) => c.id === copy.startBinding!.elementId) : null
+      if (target && target.startBinding) {
+        if (!target.boundElements) target.boundElements = []
+        if (!target.boundElements.some((b) => b.id === copy.id)) {
+          target.boundElements.push({ id: copy.id, type: 'arrow' })
+        }
+      }
+    }
+    this.scene.addAll(copies)
+    return copies.map((c) => c.id)
+  }
+
+  duplicateSelection() {
+    if (this.readOnly) return
+    const ids = [...this.selection]
+    if (!ids.length) return
+    let newIds: string[] = []
+    this.change('创建副本', ids, () => {
+      newIds = this.duplicateElements(ids)
+    })
+    this.setSelection(newIds)
+  }
+
+  copy() {
+    const selected = this.getSelected()
+    if (!selected.length) return
+    this.clipboard = JSON.parse(JSON.stringify(selected))
+    try {
+      void navigator.clipboard?.writeText(JSON.stringify({ type: 'paperboard/clipboard', elements: selected }))
+    } catch {
+      /* 忽略剪贴板权限错误 */
+    }
+  }
+
+  cut() {
+    this.copy()
+    this.deleteSelection()
+  }
+
+  async paste() {
+    if (this.readOnly) return
+    let elements: PbElement[] = this.clipboard
+    try {
+      const text = await navigator.clipboard?.readText()
+      if (text) {
+        const parsed = JSON.parse(text) as { type?: string; elements?: PbElement[] } | PbElement[]
+        if (Array.isArray(parsed)) elements = parsed
+        else if (parsed && Array.isArray(parsed.elements)) elements = parsed.elements
+      }
+    } catch {
+      /* 使用内部剪贴板 */
+    }
+    if (!elements.length) return
+    const idMap = new Map<string, string>()
+    const copies = elements.map((el) => {
+      const copy = duplicateElement(el, 16, 16)
+      copy.isDeleted = false
+      idMap.set(el.id, copy.id)
+      return copy
+    })
+    for (const copy of copies) {
+      if (copy.startBinding && idMap.has(copy.startBinding.elementId)) {
+        copy.startBinding = { ...copy.startBinding, elementId: idMap.get(copy.startBinding.elementId)! }
+      } else copy.startBinding = null
+      if (copy.endBinding && idMap.has(copy.endBinding.elementId)) {
+        copy.endBinding = { ...copy.endBinding, elementId: idMap.get(copy.endBinding.elementId)! }
+      } else copy.endBinding = null
+    }
+    this.change('粘贴', copies.map((c) => c.id), () => {
+      this.scene.addAll(copies)
+    })
+    this.setSelection(copies.map((c) => c.id))
+  }
+
+  groupSelection() {
+    if (this.readOnly) return
+    const ids = [...this.selection]
+    if (ids.length < 2) return
+    const groupId = nanoid('grp-')
+    this.change('成组', ids, () => {
+      for (const el of this.getSelected()) {
+        el.groupIds = [...el.groupIds, groupId]
+        el.versionNonce = newVersionNonce()
+      }
+    })
+  }
+
+  ungroupSelection() {
+    if (this.readOnly) return
+    const ids = [...this.selection]
+    if (!ids.length) return
+    this.change('解组', ids, () => {
+      for (const el of this.getSelected()) {
+        if (!el.groupIds.length) continue
+        el.groupIds = el.groupIds.slice(0, -1)
+        el.versionNonce = newVersionNonce()
+      }
+    })
+  }
+
+  toggleLockSelection() {
+    if (this.readOnly) return
+    const ids = [...this.selection]
+    if (!ids.length) return
+    const selected = this.getSelected()
+    const allLocked = selected.every((el) => el.locked)
+    this.change(allLocked ? '解锁' : '锁定', ids, () => {
+      for (const el of this.getSelected()) {
+        el.locked = !allLocked
+        el.versionNonce = newVersionNonce()
+      }
+    })
+  }
+
+  private reorderSelection(mode: 'front' | 'back' | 'forward' | 'backward') {
+    if (this.readOnly) return
+    const ids = new Set(this.selection)
+    if (!ids.size) return
+    this.change(
+      '调整层级',
+      [...ids],
+      () => {
+        const all = this.scene.elements
+        const selectedEls = all.filter((el) => ids.has(el.id))
+        const others = all.filter((el) => !ids.has(el.id))
+        if (mode === 'front') {
+          this.scene.elements = [...others, ...selectedEls]
+        } else if (mode === 'back') {
+          this.scene.elements = [...selectedEls, ...others]
+        } else if (mode === 'forward') {
+          for (let i = all.length - 2; i >= 0; i--) {
+            if (ids.has(all[i].id) && !ids.has(all[i + 1].id)) {
+              const tmp = all[i]
+              all[i] = all[i + 1]
+              all[i + 1] = tmp
+            }
+          }
+        } else {
+          for (let i = 1; i < all.length; i++) {
+            if (ids.has(all[i].id) && !ids.has(all[i - 1].id)) {
+              const tmp = all[i]
+              all[i] = all[i - 1]
+              all[i - 1] = tmp
+            }
+          }
+        }
+        this.scene.reindex()
+      },
+    )
+  }
+
+  bringToFront() {
+    this.reorderSelection('front')
+  }
+  sendToBack() {
+    this.reorderSelection('back')
+  }
+  bringForward() {
+    this.reorderSelection('forward')
+  }
+  sendBackward() {
+    this.reorderSelection('backward')
+  }
+
+  alignSelection(axis: 'left' | 'centerX' | 'right' | 'top' | 'centerY' | 'bottom') {
+    const selected = this.getSelected()
+    if (selected.length < 2) return
+    let b: Bounds | null = null
+    for (const el of selected) b = mergeBounds(b, getElementBounds(el))
+    if (!b) return
+    const ids = selected.map((el) => el.id)
+    this.change('对齐', ids, () => {
+      for (const el of this.getSelected()) {
+        const eb = getElementBounds(el)
+        let dx = 0
+        let dy = 0
+        if (axis === 'left') dx = b!.minX - eb.minX
+        if (axis === 'centerX') dx = (b!.minX + b!.maxX) / 2 - (eb.minX + eb.maxX) / 2
+        if (axis === 'right') dx = b!.maxX - eb.maxX
+        if (axis === 'top') dy = b!.minY - eb.minY
+        if (axis === 'centerY') dy = (b!.minY + b!.maxY) / 2 - (eb.minY + eb.maxY) / 2
+        if (axis === 'bottom') dy = b!.maxY - eb.maxY
+        el.x += dx
+        el.y += dy
+        el.versionNonce = newVersionNonce()
+      }
+      this.refreshArrowsFor(new Set(ids))
+    })
+  }
+
+  /* --------------------------------- 样式 --------------------------------- */
+
+  setStyle(patch: Partial<ElementStyle>, coalesceKey?: string) {
+    this.style = { ...this.style, ...patch }
+    const selected = this.getSelected().filter((el) => !el.locked)
+    if (!selected.length || this.readOnly) {
+      this.notify()
+      return
+    }
+    const ids = selected.map((el) => el.id)
+    this.change(
+      '修改样式',
+      ids,
+      () => {
+        for (const el of this.getSelected()) {
+          if (patch.strokeColor !== undefined) el.strokeColor = patch.strokeColor
+          if (patch.backgroundColor !== undefined) el.backgroundColor = patch.backgroundColor
+          if (patch.fillStyle !== undefined) el.fillStyle = patch.fillStyle
+          if (patch.strokeStyle !== undefined) el.strokeStyle = patch.strokeStyle
+          if (patch.strokeWidth !== undefined) el.strokeWidth = patch.strokeWidth
+          if (patch.roughness !== undefined) el.roughness = patch.roughness
+          if (patch.opacity !== undefined) el.opacity = patch.opacity
+          if (patch.roundness !== undefined) el.roundness = patch.roundness ? { ...patch.roundness } : null
+          if (patch.fontSize !== undefined) el.fontSize = patch.fontSize
+          if (patch.fontFamily !== undefined) el.fontFamily = patch.fontFamily
+          if (patch.textAlign !== undefined) el.textAlign = patch.textAlign
+          if (el.type === 'text') applyTextLayout(el, el.width)
+          el.versionNonce = newVersionNonce()
+        }
+      },
+      coalesceKey,
+    )
+  }
+
+  /* ------------------------------- 文本编辑 -------------------------------- */
+
+  startTextEditing(id: string, isNew = false, fixedWidth = false) {
+    const el = this.scene.get(id)
+    if (!el || el.type !== 'text' || this.readOnly) return
+    this.commitTextEditing()
+    this.editingTextId = id
+    this.editingFixedWidth = fixedWidth
+    this.textEditBefore = snapshotOf(this.scene.elements, [id])[0] ?? null
+    if (isNew) {
+      el.text = ''
+      el.versionNonce = newVersionNonce()
+    }
+    this.animatedIds.add(id)
+    this.textEditor.openFor(el, this.viewport, this.theme, isNew)
+    this.requestStaticRender()
+    this.notify()
+  }
+
+  private updateEditingText(text: string) {
+    if (!this.editingTextId) return
+    const el = this.scene.get(this.editingTextId)
+    if (!el) return
+    el.text = text
+    el.originalText = text
+    applyTextLayout(el, this.editingFixedWidth ? el.width : null)
+    el.versionNonce = newVersionNonce()
+    this.scene.touch()
+    this.textEditor.sync(el, this.viewport, this.theme)
+    this.requestRender()
+  }
+
+  private syncTextEditor() {
+    if (!this.editingTextId) return
+    const el = this.scene.get(this.editingTextId)
+    if (el) this.textEditor.sync(el, this.viewport, this.theme)
+  }
+
+  private closeTextEditor() {
+    this.editingTextId = null
+    this.textEditor.close()
+    this.requestStaticRender()
+  }
+
+  commitTextEditing() {
+    if (!this.editingTextId) return
+    const id = this.editingTextId
+    const el = this.scene.get(id)
+    const before = this.textEditBefore
+    this.textEditBefore = null
+    if (!el) {
+      this.closeTextEditor()
+      return
+    }
+    if (!el.text.trim()) {
+      this.closeTextEditor()
+      this.scene.remove([id])
+      this.selection.delete(id)
+      this.animatedIds.delete(id)
+      this.afterChange()
+      return
+    }
+    applyTextLayout(el, this.editingFixedWidth ? el.width : null)
+    el.versionNonce = newVersionNonce()
+    const after = snapshotOf(this.scene.elements, [id])
+    if (before && JSON.stringify(before.element.text) !== JSON.stringify(el.text)) {
+      this.history.push({
+        label: '编辑文字',
+        before: [before],
+        after,
+        selectionBefore: [id],
+        selectionAfter: [id],
+      })
+    } else if (!before) {
+      this.history.push({
+        label: '添加文字',
+        before: [],
+        after,
+        selectionBefore: [],
+        selectionAfter: [id],
+      })
+    }
+    this.closeTextEditor()
+    this.animatedIds.delete(id)
+    this.afterChange()
+  }
+
+  /* -------------------------------- 图形库 --------------------------------- */
+
+  async importLibraryFile() {
+    const files = await pickFile('.excalidrawlib,application/json')
+    if (!files.length) return
+    try {
+      const text = await readFileAsText(files[0])
+      const items = parseLibraryFile(JSON.parse(text), files[0].name)
+      if (!items.length) throw new Error('图形库里没有可用元素')
+      this.library = [...this.library, ...items]
+      this.notify()
+    } catch (err) {
+      this.onRequestUI?.({ type: 'error', message: `导入图形库失败：${(err as Error).message}` })
+    }
+  }
+
+  exportLibraryFile() {
+    downloadText(serializeLibrary(this.library), timestampForFilename('paperboard-library', 'excalidrawlib'))
+    void saveSnapshotNow(this.document())
+  }
+
+  insertLibraryItem(item: LibraryItem) {
+    if (this.readOnly) return
+    const center = this.viewportCenterScene()
+    const copies = item.elements.map((el) => {
+      const copy = duplicateElement(el, 0, 0)
+      copy.groupIds = el.groupIds.map(() => nanoid('grp-'))
+      if (!copy.groupIds.length) copy.groupIds = []
+      return copy
+    })
+    let b: Bounds | null = null
+    for (const el of copies) b = mergeBounds(b, getElementBounds(el))
+    if (!b) return
+    const dx = center[0] - (b.minX + b.maxX) / 2
+    const dy = center[1] - (b.minY + b.maxY) / 2
+    for (const el of copies) {
+      el.x += dx
+      el.y += dy
+    }
+    this.change('从图形库插入', copies.map((c) => c.id), () => {
+      this.scene.addAll(copies)
+    })
+    this.setSelection(copies.map((c) => c.id))
+  }
+
+  addLibraryItemToLibrary(item: LibraryItem) {
+    this.library = [...this.library, item]
+    this.notify()
+  }
+
+  libraryItemFromSelection(): LibraryItem | null {
+    const selected = this.getSelected()
+    if (!selected.length) return null
+    let b: Bounds | null = null
+    for (const el of selected) b = mergeBounds(b, getElementBounds(el))
+    if (!b) return null
+    const copies = selected.map((el) => {
+      const copy = deepClone(el)
+      copy.x -= b!.minX
+      copy.y -= b!.minY
+      copy.groupIds = []
+      return copy
+    })
+    return { id: nanoid('lib-'), name: `选区 ${this.library.length + 1}`, elements: copies }
+  }
+
+  /* -------------------------------- 图片 ---------------------------------- */
+
+  async insertImageFile(file: File) {
+    if (this.readOnly) return
+    const dataURL = await readFileAsDataURL(file)
+    this.insertImageDataURL(dataURL, file.type || 'image/png')
+  }
+
+  insertImageDataURL(dataURL: string, mimeType: string) {
+    if (this.readOnly) return
+    const img = new Image()
+    img.onload = () => {
+      const maxSide = 420
+      const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1))
+      const w = (img.naturalWidth || maxSide) * scale
+      const h = (img.naturalHeight || maxSide) * scale
+      const fileId = nanoid('file-')
+      this.scene.files[fileId] = { id: fileId, mimeType, dataURL, created: Date.now() }
+      const center = this.viewportCenterScene()
+      const el = newImageElement(fileId, center[0] - w / 2, center[1] - h / 2, w, h)
+      this.change('插入图片', [el.id], () => this.scene.add(el))
+      this.setSelection([el.id])
+      this.renderer.clearCache()
+      this.requestStaticRender()
+    }
+    img.onerror = () => this.onRequestUI?.({ type: 'error', message: '图片读取失败' })
+    img.src = dataURL
+  }
+
+  async pickAndInsertImage() {
+    const files = await pickFile('image/*')
+    if (files.length) await this.insertImageFile(files[0])
+  }
+
+  /* -------------------------------- 指针事件 ------------------------------- */
+
+  private attachEvents() {
+    const c = this.container
+    c.addEventListener('pointerdown', this.onPointerDown)
+    c.addEventListener('pointermove', this.onPointerMove)
+    c.addEventListener('pointerup', this.onPointerUp)
+    c.addEventListener('pointercancel', this.onPointerUp)
+    c.addEventListener('wheel', this.onWheel, { passive: false })
+    c.addEventListener('dblclick', this.onDoubleClick)
+    c.addEventListener('contextmenu', this.onContextMenu)
+    window.addEventListener('keydown', this.onKeyDown)
+    window.addEventListener('keyup', this.onKeyUp)
+  }
+
+  private detachEvents() {
+    const c = this.container
+    c.removeEventListener('pointerdown', this.onPointerDown)
+    c.removeEventListener('pointermove', this.onPointerMove)
+    c.removeEventListener('pointerup', this.onPointerUp)
+    c.removeEventListener('pointercancel', this.onPointerUp)
+    c.removeEventListener('wheel', this.onWheel)
+    c.removeEventListener('dblclick', this.onDoubleClick)
+    c.removeEventListener('contextmenu', this.onContextMenu)
+    window.removeEventListener('keydown', this.onKeyDown)
+    window.removeEventListener('keyup', this.onKeyUp)
+  }
+
+  private onContextMenu = (e: MouseEvent) => {
+    e.preventDefault()
+  }
+
+  private onWheel = (e: WheelEvent) => {
+    e.preventDefault()
+    const [sx, sy] = this.screenFromEvent(e)
+    const zoomIntent = e.ctrlKey || e.metaKey
+    if (zoomIntent) {
+      const factor = Math.exp(-e.deltaY * 0.0022)
+      this.zoomAt(sx, sy, this.viewport.zoom * factor)
+    } else {
+      const dx = e.shiftKey ? e.deltaY : e.deltaX
+      const dy = e.shiftKey ? 0 : e.deltaY
+      this.viewport.scrollX -= dx / this.viewport.zoom
+      this.viewport.scrollY -= dy / this.viewport.zoom
+      this.requestStaticRender()
+      this.syncTextEditor()
+    }
+  }
+
+  private onPointerDown = (e: PointerEvent) => {
+    if (e.button === 2) return
+    const [sx, sy] = this.screenFromEvent(e)
+    const [sceneX, sceneY] = this.toScene(sx, sy)
+    this.pointerScreen = [sx, sy]
+    this.lastPointerScene = [sceneX, sceneY]
+    e.preventDefault()
+    try {
+      this.container.setPointerCapture(e.pointerId)
+    } catch {
+      /* 某些环境不支持 */
+    }
+
+    if (this.editingTextId) this.commitTextEditing()
+
+    const panRequest = e.button === 1 || this.tool === 'hand' || this.spaceDown || this.readOnly
+    if (panRequest) {
+      this.interaction = {
+        kind: 'pan',
+        startScreen: [sx, sy],
+        startScroll: { scrollX: this.viewport.scrollX, scrollY: this.viewport.scrollY },
+      }
+      this.container.style.cursor = 'grabbing'
+      return
+    }
+
+    // 多段线绘制中：追加一个点
+    if (this.pendingLinearId && (this.tool === 'arrow' || this.tool === 'line')) {
+      const el = this.scene.get(this.pendingLinearId)
+      if (el) {
+        appendLinearPoint(el, [sceneX, sceneY])
+        el.versionNonce = newVersionNonce()
+        this.scene.touch()
+        this.animatedIds.add(el.id)
+        this.requestRender()
+      }
+      return
+    }
+
+    switch (this.tool) {
+      case 'selection':
+        this.handleSelectPointerDown(e, sceneX, sceneY, sx, sy)
+        break
+      case 'rectangle':
+      case 'ellipse':
+      case 'diamond':
+      case 'frame':
+        this.startShapeCreation(sceneX, sceneY)
+        break
+      case 'arrow':
+      case 'line':
+        this.startLinearCreation(sceneX, sceneY)
+        break
+      case 'freedraw':
+        this.startFreedraw(sceneX, sceneY)
+        break
+      case 'text':
+        this.startTextCreation(sceneX, sceneY, sx, sy)
+        break
+      case 'eraser':
+        this.startErase(sceneX, sceneY)
+        break
+      case 'laser':
+        this.startLaser(sceneX, sceneY)
+        break
+      case 'image':
+        void this.pickAndInsertImage()
+        this.setTool('selection')
+        break
+    }
+  }
+
+  private handleSelectPointerDown(e: PointerEvent, sceneX: number, sceneY: number, sx: number, sy: number) {
+    const selected = this.getSelected()
+    const threshold = 10 / this.viewport.zoom
+
+    if (selected.length && !this.readOnly) {
+      const frame = getSelectionFrame(selected)
+      if (frame) {
+        const handle = hitTestHandle(frame, sx, sy, this.viewport)
+        if (handle === 'rotation') {
+          const center: Point = [frame.x + frame.width / 2, frame.y + frame.height / 2]
+          this.interaction = {
+            kind: 'rotate',
+            center,
+            startPointerAngle: Math.atan2(sceneY - center[1], sceneX - center[0]),
+            originals: selected.filter((el) => !el.locked).map((el) => deepClone(el)),
+            frame,
+          }
+          this.beginIx('旋转', selected.map((el) => el.id))
+          this.animatedIds = new Set(selected.map((el) => el.id))
+          this.requestStaticRender()
+          return
+        }
+        if (handle) {
+          this.interaction = {
+            kind: 'resize',
+            handle,
+            frame,
+            originals: selected.filter((el) => !el.locked).map((el) => deepClone(el)),
+          }
+          this.beginIx('缩放', selected.map((el) => el.id))
+          this.animatedIds = new Set(selected.map((el) => el.id))
+          this.requestStaticRender()
+          return
+        }
+      }
+    }
+
+    const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, { threshold })
+    if (hit) {
+      const targetIds = this.expandGroupIds(hit.id)
+      if (e.shiftKey) {
+        const allSelected = targetIds.every((id) => this.selection.has(id))
+        if (allSelected) targetIds.forEach((id) => this.selection.delete(id))
+        else targetIds.forEach((id) => this.selection.add(id))
+        this.notify()
+        this.requestRender()
+        return
+      }
+      if (!targetIds.every((id) => this.selection.has(id))) {
+        this.setSelection(targetIds)
+      }
+      this.startDrag(sceneX, sceneY, e.altKey)
+      return
+    }
+
+    if (!e.shiftKey) this.clearSelection()
+    this.interaction = {
+      kind: 'marquee',
+      start: [sceneX, sceneY],
+      current: [sceneX, sceneY],
+      base: e.shiftKey ? [...this.selection] : [],
+    }
+    this.requestRender()
+  }
+
+  private startDrag(sceneX: number, sceneY: number, duplicate: boolean) {
+    let ids = [...this.selection]
+    if (!ids.length) return
+    // 锁定的元素不允许拖动
+    const movable = ids.filter((id) => !this.scene.get(id)?.locked)
+    if (!movable.length) {
+      this.notify()
+      return
+    }
+    if (duplicate) {
+      this.beginIx('复制并移动', ids)
+      const newIds = this.duplicateElements(ids)
+      ids = newIds
+      this.setSelection(newIds)
+      this.ix && (this.ix.beforeIds = [...this.ix.beforeIds, ...newIds])
+    } else {
+      this.beginIx('移动', movable)
+      ids = movable
+    }
+    const originals = ids
+      .map((id) => this.scene.get(id))
+      .filter((el): el is PbElement => !!el)
+      .map((el) => deepClone(el))
+    let b: Bounds | null = null
+    for (const el of originals) b = mergeBounds(b, getElementBounds(el))
+    this.interaction = {
+      kind: 'drag',
+      start: [sceneX, sceneY],
+      originals,
+      startBounds: b ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+      moved: false,
+    }
+    this.animatedIds = new Set(ids)
+    this.requestStaticRender()
+  }
+
+  private startShapeCreation(sceneX: number, sceneY: number) {
+    const style = { ...this.style }
+    const type = this.tool === 'frame' ? 'frame' : this.tool
+    const el =
+      type === 'frame'
+        ? newFrameElement(style, sceneX, sceneY, 0, 0)
+        : newElement(type as 'rectangle' | 'ellipse' | 'diamond', style, sceneX, sceneY, 0, 0)
+    this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style }
+    this.animatedIds = new Set([el.id])
+    this.beginIx('新增图形', [el.id])
+    this.scene.add(el)
+    this.setSelection([el.id])
+    this.requestStaticRender()
+  }
+
+  private startLinearCreation(sceneX: number, sceneY: number) {
+    const style = { ...this.style }
+    const el = newLinearElement(this.tool === 'arrow' ? 'arrow' : 'line', style, [sceneX, sceneY])
+    this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style }
+    this.animatedIds = new Set([el.id])
+    this.beginIx('新增线性元素', [el.id])
+    this.scene.add(el)
+    this.setSelection([el.id])
+    this.requestStaticRender()
+  }
+
+  private startFreedraw(sceneX: number, sceneY: number) {
+    const el = newFreedrawElement({ ...this.style }, [sceneX, sceneY])
+    this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style: { ...this.style } }
+    this.animatedIds = new Set([el.id])
+    this.beginIx('自由绘制', [el.id])
+    this.scene.add(el)
+    this.setSelection([el.id])
+    this.requestStaticRender()
+  }
+
+  private startTextCreation(sceneX: number, sceneY: number, sx: number, sy: number) {
+    const style = { ...this.style }
+    const el = newTextElement('', style, sceneX, sceneY)
+    el.width = 240
+    el.height = el.fontSize * 1.25
+    this.scene.add(el)
+    this.setTool('selection')
+    this.setSelection([el.id])
+    this.textEditBefore = null
+    this.startTextEditing(el.id, true, true)
+    this.animatedIds.add(el.id)
+    this.requestStaticRender()
+    void sx
+    void sy
+  }
+
+  private startErase(sceneX: number, sceneY: number) {
+    const before = snapshotOf(this.scene.elements, this.scene.elements.map((el) => el.id))
+    this.interaction = { kind: 'erase', last: [sceneX, sceneY], ids: new Set(), before }
+    this.eraseAt(sceneX, sceneY)
+  }
+
+  private startLaser(sceneX: number, sceneY: number) {
+    const trail = {
+      points: [[sceneX, sceneY]] as Point[],
+      color: themeColor('#e03131', this.theme),
+      alpha: 1,
+    }
+    this.laserTrails.push(trail)
+    this.interaction = { kind: 'laser', trail }
+    this.scheduleFrame()
+  }
+
+  private onPointerMove = (e: PointerEvent) => {
+    const [sx, sy] = this.screenFromEvent(e)
+    const [sceneX, sceneY] = this.toScene(sx, sy)
+    this.pointerScreen = [sx, sy]
+    this.lastPointerScene = [sceneX, sceneY]
+    const ix = this.interaction
+
+    if (!ix) {
+      // 悬停高亮
+      if (this.tool === 'selection' && !this.readOnly && !this.editingTextId) {
+        const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+          threshold: 10 / this.viewport.zoom,
+        })
+        const id = hit?.id ?? null
+        if (id !== this.hoverId) {
+          this.hoverId = id
+          this.requestRender()
+        }
+        // 控制点光标
+        const selected = this.getSelected()
+        if (selected.length) {
+          const frame = getSelectionFrame(selected)
+          if (frame) {
+            const handle = hitTestHandle(frame, sx, sy, this.viewport)
+            if (handle === 'rotation') this.container.style.cursor = 'grab'
+            else if (handle) this.container.style.cursor = this.handleCursor(handle, frame.angle)
+            else this.container.style.cursor = id ? 'move' : 'default'
+          }
+        } else {
+          this.container.style.cursor = id ? 'move' : 'default'
+        }
+      } else if (this.tool === 'eraser') {
+        this.requestRender()
+      }
+      return
+    }
+
+    switch (ix.kind) {
+      case 'pan': {
+        const dx = (sx - ix.startScreen[0]) / this.viewport.zoom
+        const dy = (sy - ix.startScreen[1]) / this.viewport.zoom
+        this.viewport.scrollX = ix.startScroll.scrollX + dx
+        this.viewport.scrollY = ix.startScroll.scrollY + dy
+        this.requestStaticRender()
+        this.syncTextEditor()
+        break
+      }
+      case 'drag': {
+        this.updateDrag(ix, sceneX, sceneY, e)
+        break
+      }
+      case 'resize': {
+        this.updateResize(ix, sceneX, sceneY, e.shiftKey)
+        break
+      }
+      case 'rotate': {
+        this.updateRotate(ix, sceneX, sceneY, e.shiftKey)
+        break
+      }
+      case 'create': {
+        this.updateCreate(ix, sceneX, sceneY, e.shiftKey, e.altKey)
+        break
+      }
+      case 'marquee': {
+        ix.current = [sceneX, sceneY]
+        const rect = {
+          minX: Math.min(ix.start[0], sceneX),
+          minY: Math.min(ix.start[1], sceneY),
+          maxX: Math.max(ix.start[0], sceneX),
+          maxY: Math.max(ix.start[1], sceneY),
+        }
+        const hits = this.scene.getElementsInRect(rect, false)
+        const ids = new Set(ix.base)
+        for (const el of hits) {
+          for (const id of this.expandGroupIds(el.id)) ids.add(id)
+        }
+        this.selection = ids
+        this.requestRender()
+        this.notify()
+        break
+      }
+      case 'erase': {
+        ix.last = [sceneX, sceneY]
+        this.eraseAt(sceneX, sceneY)
+        break
+      }
+      case 'laser': {
+        ix.trail.points.push([sceneX, sceneY])
+        this.scheduleFrame()
+        break
+      }
+    }
+  }
+
+  private handleCursor(handle: HandleType, angle: number) {
+    if (handle === 'rotation') return 'grab'
+    const base: Record<string, number> = { n: 0, ne: 45, e: 90, se: 135, s: 180, sw: 225, w: 270, nw: 315 }
+    const deg = (base[handle] + (angle * 180) / Math.PI + 720) % 360
+    const cursors = ['ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize']
+    return cursors[Math.round(deg / 45) % 4]
+  }
+
+  private updateDrag(ix: Extract<Interaction, { kind: 'drag' }>, sceneX: number, sceneY: number, e: PointerEvent) {
+    let dx = sceneX - ix.start[0]
+    let dy = sceneY - ix.start[1]
+    if (!ix.moved && Math.hypot(dx, dy) * this.viewport.zoom > 1) ix.moved = true
+    if (e.shiftKey) {
+      if (Math.abs(dx) > Math.abs(dy)) dy = 0
+      else dx = 0
+    }
+
+    let snapLines: SnapLine[] = []
+    if (this.snapEnabled && !e.ctrlKey && !e.metaKey) {
+      const moving: Bounds = {
+        minX: ix.startBounds.minX + dx,
+        minY: ix.startBounds.minY + dy,
+        maxX: ix.startBounds.maxX + dx,
+        maxY: ix.startBounds.maxY + dy,
+      }
+      const movingIds = new Set(ix.originals.map((o) => o.id))
+      const viewBounds = {
+        minX: -this.viewport.scrollX - 200,
+        minY: -this.viewport.scrollY - 200,
+        maxX: -this.viewport.scrollX + this.renderer.width / this.viewport.zoom + 200,
+        maxY: -this.viewport.scrollY + this.renderer.height / this.viewport.zoom + 200,
+      }
+      const others = this.scene
+        .getElementsInBounds(viewBounds)
+        .filter((el) => !movingIds.has(el.id))
+        .map((el) => getElementBounds(el))
+      const snap = computeSnapping(moving, others, this.viewport.zoom)
+      dx += snap.dx
+      dy += snap.dy
+      snapLines = snap.lines
+    }
+    this.overlay.snapLines = snapLines
+
+    for (const orig of ix.originals) {
+      const el = this.scene.get(orig.id)
+      if (!el || el.locked) continue
+      el.x = orig.x + dx
+      el.y = orig.y + dy
+      el.versionNonce = newVersionNonce()
+    }
+    const movedIds = new Set(ix.originals.map((o) => o.id))
+    for (const id of this.refreshArrowsFor(movedIds)) this.animatedIds.add(id)
+    this.scene.touch()
+    this.requestRender()
+  }
+
+  private updateResize(
+    ix: Extract<Interaction, { kind: 'resize' }>,
+    sceneX: number,
+    sceneY: number,
+    keepAspect: boolean,
+  ) {
+    const local = sceneToFrameLocal(ix.frame, sceneX, sceneY)
+    const newFrame = resizedFrame(ix.frame, ix.handle, local.x, local.y, keepAspect)
+    this.applyResize(ix.frame, newFrame, ix.originals)
+  }
+
+  private applyResize(frame: SelectionFrame, newFrame: SelectionFrame, originals: PbElement[]) {
+    const sx = frame.width === 0 ? 1 : newFrame.width / frame.width
+    const sy = frame.height === 0 ? 1 : newFrame.height / frame.height
+    const single = originals.length === 1
+    const rotated = Math.abs(originals[0]?.angle ?? 0) > 0.0001
+
+    for (const orig of originals) {
+      const el = this.scene.get(orig.id)
+      if (!el || el.locked) continue
+
+      if (single && el.type === 'text') {
+        const newWidth = Math.max(orig.width * sx, 12)
+        const origin = frameLocalToScene(frame, newFrame.x, newFrame.y)
+        el.x = origin.x
+        el.y = origin.y
+        applyTextLayout(el, newWidth)
+        el.versionNonce = newVersionNonce()
+        continue
+      }
+
+      if (single && rotated) {
+        const newCenter = frameLocalToScene(
+          frame,
+          newFrame.x + newFrame.width / 2,
+          newFrame.y + newFrame.height / 2,
+        )
+        if (el.type === 'line' || el.type === 'arrow' || el.type === 'freedraw') {
+          el.x = orig.x
+          el.y = orig.y
+          el.points = orig.points.map(([px, py]) => {
+            const sp = frameLocalToScene(frame, px * sx, py * sy)
+            return [sp.x - orig.x, sp.y - orig.y] as Point
+          })
+          normalizeLinearElement(el)
+        } else {
+          el.width = newFrame.width
+          el.height = newFrame.height
+          el.x = newCenter.x - el.width / 2
+          el.y = newCenter.y - el.height / 2
+        }
+        el.versionNonce = newVersionNonce()
+        continue
+      }
+
+      // 轴对齐：按帧局部坐标等比缩放
+      const lx = (orig.x - frame.x) * sx
+      const ly = (orig.y - frame.y) * sy
+      const pos = frameLocalToScene(frame, lx, ly)
+      el.x = pos.x
+      el.y = pos.y
+      if (el.type === 'text') {
+        el.width = Math.max(orig.width * sx, 12)
+        applyTextLayout(el, el.width)
+      } else if (el.type === 'line' || el.type === 'arrow' || el.type === 'freedraw') {
+        el.points = orig.points.map(([px, py]) => [px * sx, py * sy] as Point)
+        normalizeLinearElement(el)
+      } else {
+        el.width = Math.max(orig.width * sx, 1)
+        el.height = Math.max(orig.height * sy, 1)
+      }
+      el.versionNonce = newVersionNonce()
+    }
+    const ids = new Set(originals.map((o) => o.id))
+    for (const id of this.refreshArrowsFor(ids)) this.animatedIds.add(id)
+    this.scene.touch()
+    this.requestRender()
+  }
+
+  private updateRotate(
+    ix: Extract<Interaction, { kind: 'rotate' }>,
+    sceneX: number,
+    sceneY: number,
+    snap: boolean,
+  ) {
+    const pointerAngle = Math.atan2(sceneY - ix.center[1], sceneX - ix.center[0])
+    let delta = pointerAngle - ix.startPointerAngle
+    if (ix.originals.length === 1) {
+      const orig = ix.originals[0]
+      let angle = orig.angle + delta
+      if (snap) angle = snapAngle(angle)
+      const el = this.scene.get(orig.id)
+      if (el && !el.locked) {
+        el.angle = angle
+        el.versionNonce = newVersionNonce()
+      }
+    } else {
+      if (snap) delta = snapAngle(delta)
+      for (const orig of ix.originals) {
+        const el = this.scene.get(orig.id)
+        if (!el || el.locked) continue
+        const ec = elementCenter(orig)
+        const cos = Math.cos(delta)
+        const sin = Math.sin(delta)
+        const dx = ec[0] - ix.center[0]
+        const dy = ec[1] - ix.center[1]
+        const nx = ix.center[0] + dx * cos - dy * sin
+        const ny = ix.center[1] + dx * sin + dy * cos
+        el.angle = orig.angle + delta
+        el.x = nx - orig.width / 2
+        el.y = ny - orig.height / 2
+        el.versionNonce = newVersionNonce()
+      }
+    }
+    const ids = new Set(ix.originals.map((o) => o.id))
+    for (const id of this.refreshArrowsFor(ids)) this.animatedIds.add(id)
+    this.scene.touch()
+    this.requestRender()
+  }
+
+  private updateCreate(
+    ix: Extract<Interaction, { kind: 'create' }>,
+    sceneX: number,
+    sceneY: number,
+    keepRatio: boolean,
+    fromCenter: boolean,
+  ) {
+    const el = ix.element
+    const type = el.type
+    if (type === 'freedraw') {
+      const last = el.points[el.points.length - 1]
+      const lastAbs: Point = [el.x + last[0], el.y + last[1]]
+      const dist = Math.hypot(sceneX - lastAbs[0], sceneY - lastAbs[1]) * this.viewport.zoom
+      if (dist < 2) return
+      appendLinearPoint(el, [sceneX, sceneY])
+      el.versionNonce = newVersionNonce()
+      this.scene.touch()
+      this.requestRender()
+      return
+    }
+    if (type === 'line' || type === 'arrow') {
+      let tx = sceneX
+      let ty = sceneY
+      if (keepRatio) {
+        const angle = Math.atan2(ty - ix.start[1], tx - ix.start[0])
+        const snapped = snapAngle(angle)
+        const len = Math.hypot(tx - ix.start[0], ty - ix.start[1])
+        tx = ix.start[0] + Math.cos(snapped) * len
+        ty = ix.start[1] + Math.sin(snapped) * len
+      }
+      if (el.points.length < 2) el.points.push([0, 0])
+      const absFrom = this.sceneAbsoluteFirstPoint(el)
+      el.points[el.points.length - 1] = [tx - el.x, ty - el.y]
+      void absFrom
+      normalizeLinearElement(el)
+      el.versionNonce = newVersionNonce()
+      this.scene.touch()
+      this.requestRender()
+      return
+    }
+
+    const [sx0, sy0] = ix.start
+    let x = sx0
+    let y = sy0
+    let w = sceneX - sx0
+    let h = sceneY - sy0
+    if (keepRatio) {
+      const size = Math.max(Math.abs(w), Math.abs(h))
+      w = Math.sign(w || 1) * size
+      h = Math.sign(h || 1) * size
+    }
+    if (fromCenter) {
+      x = sx0 - Math.abs(w)
+      y = sy0 - Math.abs(h)
+      w = Math.abs(w) * 2
+      h = Math.abs(h) * 2
+    } else {
+      if (w < 0) {
+        x = sx0 + w
+        w = -w
+      }
+      if (h < 0) {
+        y = sy0 + h
+        h = -h
+      }
+    }
+    el.x = x
+    el.y = y
+    el.width = w
+    el.height = h
+    el.versionNonce = newVersionNonce()
+    this.scene.touch()
+    this.requestRender()
+  }
+
+  private sceneAbsoluteFirstPoint(el: PbElement): Point {
+    const first = el.points[0]
+    return [el.x + first[0], el.y + first[1]]
+  }
+
+  private onPointerUp = (e: PointerEvent) => {
+    try {
+      this.container.releasePointerCapture(e.pointerId)
+    } catch {
+      /* ignore */
+    }
+    const ix = this.interaction
+    this.interaction = null
+    this.overlay.snapLines = []
+    this.container.style.cursor = this.readOnly
+      ? 'grab'
+      : this.spaceDown || this.tool === 'hand'
+        ? 'grab'
+        : this.tool === 'selection'
+          ? 'default'
+          : this.tool === 'text'
+            ? 'text'
+            : this.tool === 'eraser'
+              ? 'cell'
+              : 'crosshair'
+    if (!ix) return
+
+    switch (ix.kind) {
+      case 'pan':
+        this.notify()
+        break
+      case 'drag':
+      case 'resize':
+      case 'rotate': {
+        const movingIds = new Set(ix.originals.map((o) => o.id))
+        // 松手时才重新判断箭头吸附
+        const affected = this.refreshArrowsFor(movingIds, true)
+        for (const id of affected) this.animatedIds.add(id)
+        this.scene.touch()
+        this.commitIx()
+        this.animatedIds.clear()
+        this.requestStaticRender()
+        break
+      }
+      case 'create': {
+        this.finalizeCreate(ix)
+        break
+      }
+      case 'marquee': {
+        this.notify()
+        this.requestRender()
+        break
+      }
+      case 'erase': {
+        if (ix.ids.size) {
+          const after = snapshotOf(this.scene.elements, [...ix.ids])
+          const allIds = new Set([...ix.before.map((s) => s.element.id), ...after.map((s) => s.element.id)])
+          const beforeSnaps = ix.before.filter((s) => allIds.has(s.element.id))
+          this.history.push({
+            label: '橡皮擦除',
+            before: beforeSnaps,
+            after,
+            selectionBefore: [],
+            selectionAfter: [...this.selection],
+          })
+          this.afterChange()
+        }
+        break
+      }
+      case 'laser': {
+        this.scheduleFrame()
+        break
+      }
+    }
+  }
+
+  private finalizeCreate(ix: Extract<Interaction, { kind: 'create' }>) {
+    const el = ix.element
+    const exists = this.scene.has(el.id)
+    const tiny =
+      (el.type === 'rectangle' || el.type === 'ellipse' || el.type === 'diamond' || el.type === 'frame') &&
+      (el.width < 3 || el.height < 3)
+    const linear = el.type === 'line' || el.type === 'arrow'
+
+    if (!exists) {
+      this.animatedIds.clear()
+      return
+    }
+
+    if (tiny) {
+      this.scene.remove([el.id])
+      this.selection.delete(el.id)
+      this.animatedIds.delete(el.id)
+      this.ix = null
+      this.afterChange()
+      this.setTool('selection')
+      return
+    }
+
+    if (linear) {
+      const pts = el.points
+      const dist = Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1])
+      if (dist * this.viewport.zoom < 4) {
+        // 单击模式：进入多段线绘制
+        this.commitIx()
+        this.animatedIds.delete(el.id)
+        this.pendingLinearId = el.id
+        this.requestStaticRender()
+        return
+      }
+      // 绑定端点
+      this.bindArrowEnds(el)
+    }
+
+    this.commitIx()
+    this.animatedIds.clear()
+    this.requestStaticRender()
+    this.setTool('selection')
+  }
+
+  private bindArrowEnds(el: PbElement) {
+    if (el.type !== 'arrow') return
+    const pts = el.points
+    const firstAbs: Point = [el.x + pts[0][0], el.y + pts[0][1]]
+    const lastAbs: Point = [el.x + pts[pts.length - 1][0], el.y + pts[pts.length - 1][1]]
+    const threshold = 16 / this.viewport.zoom
+    const others = this.scene.elements.filter((e) => e.id !== el.id)
+    const startTarget = findBindingCandidate(others, el, firstAbs[0], firstAbs[1], threshold)
+    if (startTarget) tryBindArrowEndpoint(el, 'start', startTarget, this.scene)
+    const endTarget = findBindingCandidate(others, el, lastAbs[0], lastAbs[1], threshold)
+    if (endTarget) tryBindArrowEndpoint(el, 'end', endTarget, this.scene)
+    updateArrowFromBindings(el, this.scene)
+  }
+
+  private updateBindingForMovingArrow(el: PbElement) {
+    if (el.type !== 'arrow' && el.type !== 'line') return
+    const pts = el.points
+    const firstAbs: Point = [el.x + pts[0][0], el.y + pts[0][1]]
+    const lastAbs: Point = [el.x + pts[pts.length - 1][0], el.y + pts[pts.length - 1][1]]
+    const threshold = 16 / this.viewport.zoom
+    const others = this.scene.elements.filter((e) => e.id !== el.id)
+    const startTarget = findBindingCandidate(others, el, firstAbs[0], firstAbs[1], threshold)
+    tryBindArrowEndpoint(el, 'start', startTarget, this.scene)
+    const endTarget = findBindingCandidate(others, el, lastAbs[0], lastAbs[1], threshold)
+    tryBindArrowEndpoint(el, 'end', endTarget, this.scene)
+  }
+
+  /** 元素变动后刷新依赖它的箭头，返回受影响的箭头 id */
+  private refreshArrowsFor(ids: Set<string>, rebind = false): string[] {
+    if (!ids.size) return []
+    const affected: string[] = []
+    for (const el of this.scene.elements) {
+      if (el.type !== 'arrow' && el.type !== 'line') continue
+      if (ids.has(el.id)) {
+        if (rebind) {
+          this.updateBindingForMovingArrow(el)
+          updateArrowFromBindings(el, this.scene)
+          el.versionNonce = newVersionNonce()
+        }
+        affected.push(el.id)
+        continue
+      }
+      const s = el.startBinding?.elementId
+      const e = el.endBinding?.elementId
+      if ((s && ids.has(s)) || (e && ids.has(e))) {
+        updateArrowFromBindings(el, this.scene)
+        el.versionNonce = newVersionNonce()
+        affected.push(el.id)
+      }
+    }
+    return affected
+  }
+
+  private eraseAt(sceneX: number, sceneY: number) {
+    if (this.eraserMode === 'element') {
+      const hits = getElementsAtPosition(this.scene.elements, sceneX, sceneY, 8 / this.viewport.zoom)
+      if (!hits.length) return
+      const ids = hits.map((el) => el.id)
+      const ix = this.interaction
+      if (ix?.kind === 'erase') ids.forEach((id) => ix.ids.add(id))
+      detachArrowsFrom(this.scene.elements, new Set(ids))
+      this.scene.remove(ids)
+      for (const id of ids) this.selection.delete(id)
+      this.scene.touch()
+      this.requestStaticRender()
+      return
+    }
+
+    // 笔迹擦除：只处理 freedraw
+    const radius = 10 / this.viewport.zoom
+    const targets = this.scene.elements.filter(
+      (el) => el.type === 'freedraw' && boundsContainPoint(getElementBounds(el, radius), sceneX, sceneY),
+    )
+    const ix = this.interaction
+    let changed = false
+    for (const el of targets) {
+      const origX = el.x
+      const origY = el.y
+      const pieces: Point[][] = []
+      let currentPiece: Point[] = []
+      for (const [px, py] of el.points) {
+        const absX = origX + px
+        const absY = origY + py
+        const d = Math.hypot(absX - sceneX, absY - sceneY)
+        if (d <= radius) {
+          if (currentPiece.length > 1) pieces.push(currentPiece)
+          currentPiece = []
+        } else {
+          currentPiece.push([px, py])
+        }
+      }
+      if (currentPiece.length > 1) pieces.push(currentPiece)
+      const originalCount = el.points.length
+      const kept = pieces.reduce((sum, p) => sum + p.length, 0)
+      if (kept === originalCount) continue
+      changed = true
+      if (ix?.kind === 'erase') ix.ids.add(el.id)
+      if (!pieces.length) {
+        this.scene.remove([el.id])
+        continue
+      }
+      el.x = origX
+      el.y = origY
+      el.points = pieces[0]
+      normalizeLinearElement(el)
+      el.versionNonce = newVersionNonce()
+      // 剩余片段作为新元素（同一笔迹被擦断的情况）
+      for (let i = 1; i < pieces.length; i++) {
+        const copy = duplicateElement(el, 0, 0)
+        copy.x = origX
+        copy.y = origY
+        copy.points = pieces[i]
+        normalizeLinearElement(copy)
+        this.scene.add(copy)
+        if (ix?.kind === 'erase') ix.ids.add(copy.id)
+      }
+    }
+    if (changed) {
+      this.scene.touch()
+      this.requestStaticRender()
+    }
+  }
+
+  private onDoubleClick = (e: MouseEvent) => {
+    if (this.readOnly) return
+    const [sx, sy] = this.screenFromEvent(e)
+    const [sceneX, sceneY] = this.toScene(sx, sy)
+    if (this.pendingLinearId) {
+      this.finishPendingLinear(true)
+      return
+    }
+    if (this.tool !== 'selection') {
+      if (this.tool === 'text') return
+    }
+    const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+      threshold: 10 / this.viewport.zoom,
+    })
+    if (hit) {
+      if (hit.type === 'text') {
+        this.startTextEditing(hit.id, false, false)
+      } else if (hit.type === 'frame') {
+        // 双击 frame 标题可重命名
+        const frameLocalY = sceneY - hit.y
+        if (frameLocalY < 0) {
+          const name = window.prompt('画板名称', hit.name ?? '画板')
+          if (name != null) {
+            this.change('重命名画板', [hit.id], () => {
+              hit.name = name || '画板'
+              hit.versionNonce = newVersionNonce()
+            })
+          }
+        }
+      }
+      return
+    }
+    // 空白处双击 → 新建文本
+    const style = { ...this.style }
+    const el = newTextElement('', style, sceneX, sceneY)
+    el.width = 240
+    el.height = el.fontSize * 1.25
+    this.scene.add(el)
+    this.setSelection([el.id])
+    this.textEditBefore = null
+    this.startTextEditing(el.id, true, true)
+    this.requestStaticRender()
+  }
+
+  private finishPendingLinear(commit: boolean) {
+    const id = this.pendingLinearId
+    if (!id) return
+    this.pendingLinearId = null
+    const el = this.scene.get(id)
+    if (!el) return
+    if (!commit) {
+      this.scene.remove([id])
+      this.selection.delete(id)
+      this.animatedIds.delete(id)
+      this.afterChange()
+      return
+    }
+    this.bindArrowEnds(el)
+    this.animatedIds.delete(id)
+    this.afterChange()
+  }
+
+  /* -------------------------------- 键盘 ---------------------------------- */
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    if (e.code === 'Space') {
+      this.spaceDown = false
+      this.updateCursor()
+    }
+  }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    const target = e.target as HTMLElement | null
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return
+    }
+    const mod = e.ctrlKey || e.metaKey
+    const key = e.key
+    const lower = key.toLowerCase()
+
+    if (e.code === 'Space' && !mod) {
+      e.preventDefault()
+      this.spaceDown = true
+      this.updateCursor()
+      return
+    }
+
+    if (mod) {
+      switch (lower) {
+        case 'z':
+          e.preventDefault()
+          if (e.shiftKey) this.redo()
+          else this.undo()
+          return
+        case 'y':
+          e.preventDefault()
+          this.redo()
+          return
+        case 'c':
+          e.preventDefault()
+          this.copy()
+          return
+        case 'x':
+          e.preventDefault()
+          this.cut()
+          return
+        case 'v':
+          e.preventDefault()
+          void this.paste()
+          return
+        case 'd':
+          e.preventDefault()
+          this.duplicateSelection()
+          return
+        case 'a':
+          e.preventDefault()
+          this.selectAll()
+          return
+        case 'g':
+          e.preventDefault()
+          if (e.shiftKey) this.ungroupSelection()
+          else this.groupSelection()
+          return
+        case 'l':
+          if (e.shiftKey) {
+            e.preventDefault()
+            this.toggleLockSelection()
+            return
+          }
+          break
+        case 's':
+          e.preventDefault()
+          if (e.shiftKey) this.onRequestUI?.({ type: 'export' })
+          else void this.saveFile()
+          return
+        case 'o':
+          e.preventDefault()
+          void this.openFile()
+          return
+        case 'e':
+          if (e.shiftKey) {
+            e.preventDefault()
+            this.onRequestUI?.({ type: 'export' })
+            return
+          }
+          break
+        case 'k':
+          e.preventDefault()
+          this.onRequestUI?.({ type: 'commandPalette' })
+          return
+        case '/':
+          e.preventDefault()
+          this.onRequestUI?.({ type: 'commandPalette' })
+          return
+        case '0':
+          e.preventDefault()
+          this.resetZoom()
+          return
+        case '=':
+        case '+':
+          e.preventDefault()
+          this.zoomIn()
+          return
+        case '-':
+          e.preventDefault()
+          this.zoomOut()
+          return
+        case "'":
+          e.preventDefault()
+          this.cycleGridMode()
+          return
+        case '[':
+          e.preventDefault()
+          if (e.shiftKey) this.sendToBack()
+          else this.sendBackward()
+          return
+        case ']':
+          e.preventDefault()
+          if (e.shiftKey) this.bringToFront()
+          else this.bringForward()
+          return
+        default:
+          break
+      }
+      return
+    }
+
+    if (e.key === 'Shift') return
+    if (e.shiftKey && (e.code === 'Digit1' || e.code === 'Digit2')) {
+      e.preventDefault()
+      if (e.code === 'Digit1') this.zoomToFit()
+      else this.zoomToSelection()
+      return
+    }
+
+    switch (lower) {
+      case 'v':
+        this.setTool('selection')
+        return
+      case 'h':
+        this.setTool('hand')
+        return
+      case 'r':
+        this.setTool('rectangle')
+        return
+      case 'o':
+        this.setTool('ellipse')
+        return
+      case 'd':
+        this.setTool('diamond')
+        return
+      case 'a':
+        this.setTool('arrow')
+        return
+      case 'l':
+        this.setTool('line')
+        return
+      case 'p':
+        this.setTool('freedraw')
+        return
+      case 't':
+        this.setTool('text')
+        return
+      case 'e':
+        this.setTool('eraser')
+        return
+      case 'f':
+        this.setTool('frame')
+        return
+      case 'k':
+        this.setTool('laser')
+        return
+      case 'i':
+        void this.pickAndInsertImage()
+        return
+      case 'delete':
+      case 'backspace':
+        e.preventDefault()
+        this.deleteSelection()
+        return
+      case 'escape':
+        if (this.pendingLinearId) {
+          this.finishPendingLinear(false)
+          return
+        }
+        if (this.interaction) {
+          this.interaction = null
+          this.animatedIds.clear()
+          this.requestStaticRender()
+          return
+        }
+        if (this.selection.size) {
+          this.clearSelection()
+          return
+        }
+        this.setTool('selection')
+        return
+      case 'enter': {
+        if (this.pendingLinearId) {
+          this.finishPendingLinear(true)
+          return
+        }
+        const selected = this.getSelected()
+        if (selected.length === 1 && selected[0].type === 'text') {
+          this.startTextEditing(selected[0].id, false, false)
+          return
+        }
+        return
+      }
+      case 'arrowleft':
+      case 'arrowright':
+      case 'arrowup':
+      case 'arrowdown': {
+        if (!this.selection.size) return
+        e.preventDefault()
+        const step = e.shiftKey ? 10 : 1
+        const dx = lower === 'arrowleft' ? -step : lower === 'arrowright' ? step : 0
+        const dy = lower === 'arrowup' ? -step : lower === 'arrowdown' ? step : 0
+        const ids = [...this.selection]
+        this.change(
+          '移动',
+          ids,
+          () => {
+            for (const el of this.getSelected()) {
+              if (el.locked) continue
+              el.x += dx
+              el.y += dy
+              el.versionNonce = newVersionNonce()
+            }
+            this.refreshArrowsFor(new Set(ids))
+          },
+          'nudge',
+        )
+        return
+      }
+      case '[':
+        this.sendBackward()
+        return
+      case ']':
+        this.bringForward()
+        return
+      default:
+        return
+    }
+  }
+
+  /* ------------------------------ 文档与持久化 ----------------------------- */
+
+  private buildAppState(): AppStateDoc {
+    return {
+      viewBackgroundColor: '#ffffff',
+      gridSize: 20,
+      scrollX: this.viewport.scrollX,
+      scrollY: this.viewport.scrollY,
+      zoom: this.viewport.zoom,
+      selectedIds: [...this.selection],
+      theme: this.theme,
+    }
+  }
+
+  document() {
+    return sceneToDocument(this.scene, this.buildAppState())
+  }
+
+  newDocument() {
+    this.closeTextEditor()
+    this.scene.clear()
+    this.history.clear()
+    this.selection.clear()
+    this.viewport = { scrollX: 0, scrollY: 0, zoom: 1 }
+    this.animatedIds.clear()
+    this.afterChange()
+  }
+
+  loadDocument(parsed: ParsedDocument, options: { resetViewport?: boolean } = {}) {
+    this.closeTextEditor()
+    this.scene.replaceAll(parsed.elements, parsed.files)
+    this.selection.clear()
+    this.animatedIds.clear()
+    this.history.clear()
+    this.renderer.clearCache()
+    const app = parsed.appState
+    if (options.resetViewport !== false && app.zoom) {
+      this.viewport = {
+        scrollX: app.scrollX ?? 0,
+        scrollY: app.scrollY ?? 0,
+        zoom: clamp(app.zoom, MIN_ZOOM, MAX_ZOOM),
+      }
+    } else {
+      this.zoomToFit()
+    }
+    if (app.theme === 'dark' || app.theme === 'light') this.theme = app.theme
+    this.afterChange()
+  }
+
+  async loadFromStorage(): Promise<boolean> {
+    try {
+      const doc = await loadCurrent()
+      if (!doc) return false
+      this.loadDocument(parseDocument(doc), { resetViewport: true })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private scheduleAutosave() {
+    if (this.readOnly) return
+    if (this.autosaveTimer) window.clearTimeout(this.autosaveTimer)
+    this.autosaveTimer = window.setTimeout(() => {
+      this.autosaveTimer = null
+      void this.flushAutosave()
+    }, 700)
+  }
+
+  async flushAutosave() {
+    if (this.readOnly) return
+    try {
+      const doc = this.document()
+      await saveCurrent(doc)
+      await maybeSaveSnapshot(doc)
+      this.lastSavedAt = Date.now()
+      this.notify()
+    } catch {
+      /* IndexedDB 不可用时静默失败 */
+    }
+  }
+
+  async listSnapshots(): Promise<SnapshotMeta[]> {
+    return listSnapshots()
+  }
+
+  async restoreSnapshot(id: string) {
+    const doc = await getSnapshot(id)
+    if (!doc) return
+    this.loadDocument(parseDocument(doc), { resetViewport: false })
+    await this.flushAutosave()
+  }
+
+  async saveSnapshot() {
+    await saveSnapshotNow(this.document())
+    this.notify()
+  }
+
+  async saveFile() {
+    const doc = this.document()
+    downloadText(documentToJSON(doc), timestampForFilename('paperboard', 'excalidraw'))
+    await this.flushAutosave()
+  }
+
+  async openFile() {
+    const files = await pickFile('.excalidraw,application/json')
+    if (!files.length) return
+    try {
+      const text = await readFileAsText(files[0])
+      const parsed = parseDocumentText(text)
+      this.loadDocument(parsed, { resetViewport: true })
+      await this.flushAutosave()
+    } catch (err) {
+      this.onRequestUI?.({ type: 'error', message: `打开文件失败：${(err as Error).message}` })
+    }
+  }
+
+  async exportPNG(options: { scale: number; transparent: boolean; selectionOnly: boolean }) {
+    const elements = options.selectionOnly ? this.getSelected() : this.scene.elements
+    if (!elements.length) {
+      this.onRequestUI?.({ type: 'error', message: '画布为空，无法导出' })
+      return
+    }
+    try {
+      const blob = await exportPNGBlob({
+        elements,
+        files: this.scene.files,
+        theme: this.theme,
+        background: this.config().background,
+        transparent: options.transparent,
+        scale: options.scale,
+        padding: 20,
+      })
+      downloadBlob(blob, timestampForFilename('paperboard', 'png'))
+    } catch (err) {
+      this.onRequestUI?.({ type: 'error', message: `导出 PNG 失败：${(err as Error).message}` })
+    }
+  }
+
+  exportSVG(options: { transparent: boolean; selectionOnly: boolean }) {
+    const elements = options.selectionOnly ? this.getSelected() : this.scene.elements
+    if (!elements.length) {
+      this.onRequestUI?.({ type: 'error', message: '画布为空，无法导出' })
+      return
+    }
+    try {
+      const svg = exportSVGString({
+        elements,
+        files: this.scene.files,
+        theme: this.theme,
+        background: this.config().background,
+        transparent: options.transparent,
+        scale: 1,
+        padding: 20,
+      })
+      downloadText(svg, timestampForFilename('paperboard', 'svg'), 'image/svg+xml')
+    } catch (err) {
+      this.onRequestUI?.({ type: 'error', message: `导出 SVG 失败：${(err as Error).message}` })
+    }
+  }
+
+  /** 生成只读分享链接（不含任何服务器） */
+  buildShareLink(): string {
+    const doc = this.document()
+    doc.appState.selectedIds = []
+    const hash = buildShareHash(doc)
+    const base = `${window.location.origin}${window.location.pathname}${window.location.search}`
+    return `${base}${hash}`
+  }
+
+  async copyShareLink(): Promise<string> {
+    const link = this.buildShareLink()
+    try {
+      await navigator.clipboard.writeText(link)
+    } catch {
+      /* 无剪贴板权限时返回链接由 UI 展示 */
+    }
+    return link
+  }
+
+  /** 分享内容导入为可编辑画布 */
+  importShareDocument(parsed: ParsedDocument) {
+    this.setReadOnly(false)
+    this.loadDocument(parsed, { resetViewport: true })
+    this.history.clear()
+    void this.flushAutosave()
+  }
+
+  readShareHash(hash: string): ParsedDocument | null {
+    return parseShareHash(hash)
+  }
+
+  /** 供命令面板与外部调用的“创建 frame” */
+  createFrameFromSelection() {
+    const selected = this.getSelected().filter((el) => el.type !== 'frame')
+    if (!selected.length) {
+      this.onRequestUI?.({ type: 'error', message: '请先选中元素' })
+      return
+    }
+    let b: Bounds | null = null
+    for (const el of selected) b = mergeBounds(b, getElementBounds(el))
+    if (!b) return
+    const padding = 24
+    const frame = newFrameElement(
+      { ...this.style },
+      b.minX - padding,
+      b.minY - padding,
+      b.maxX - b.minX + padding * 2,
+      b.maxY - b.minY + padding * 2,
+    )
+    const ids = selected.map((el) => el.id)
+    this.change('创建画板', [...ids, frame.id], () => {
+      this.scene.add(frame, 0)
+      for (const el of selected) {
+        el.frameId = frame.id
+        el.versionNonce = newVersionNonce()
+      }
+    })
+    this.setSelection([frame.id])
+  }
+
+  /* ------------------------------ 调试与自检 ------------------------------- */
+
+  /** 生成 N 个随机元素，用于性能自检 */
+  generateTestElements(count: number) {
+    const types: ('rectangle' | 'ellipse' | 'diamond' | 'arrow' | 'line' | 'text')[] = [
+      'rectangle',
+      'ellipse',
+      'diamond',
+      'arrow',
+      'line',
+      'text',
+    ]
+    const cols = Math.ceil(Math.sqrt(count))
+    const elements: PbElement[] = []
+    for (let i = 0; i < count; i++) {
+      const type = types[i % types.length]
+      const x = (i % cols) * 160 + Math.random() * 40
+      const y = Math.floor(i / cols) * 140 + Math.random() * 40
+      const style: ElementStyle = {
+        ...this.style,
+        strokeColor: ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00'][i % 5],
+        backgroundColor: ['transparent', '#ffc9c9', '#b2f2ff', '#ffec99'][i % 4],
+      }
+      let el: PbElement
+      if (type === 'text') {
+        el = newTextElement(`文本 ${i}`, style, x, y)
+      } else if (type === 'line' || type === 'arrow') {
+        el = newLinearElement(type, style, [x, y])
+        el.points = [
+          [0, 0],
+          [100 + Math.random() * 30, 60 + Math.random() * 30],
+        ]
+        normalizeLinearElement(el)
+      } else {
+        el = newElement(type, style, x, y, 100 + Math.random() * 40, 70 + Math.random() * 30)
+      }
+      el.seed = randomSeed()
+      elements.push(el)
+    }
+    this.scene.addAll(elements)
+    this.afterChange()
+    this.zoomToFit()
+  }
+
+  /** 与 Excalidraw 互操作时的命中检查（调试用） */
+  hitTestAt(sceneX: number, sceneY: number) {
+    return this.scene.elements.filter((el) => hitTestElement(el, sceneX, sceneY, 10 / this.viewport.zoom))
+  }
+}
+
+export { mergeBounds }
