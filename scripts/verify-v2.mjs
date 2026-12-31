@@ -679,10 +679,11 @@ async function main() {
       badgeInIcon: !!b && b.getBoundingClientRect().right <= rect.right + 1 && b.getBoundingClientRect().bottom <= rect.bottom + 1 && b.getBoundingClientRect().left >= rect.left,
     }
   })()`)
+  const TOOL_COUNT = 15
   check(
-    '工具栏：快捷键徽标常驻（13 个工具、图标内右下、不占布局）',
-    badgeInfo.count === 13 &&
-      badgeInfo.withBadge === 13 &&
+    '工具栏：快捷键徽标常驻（每个工具都有、图标内右下、不占布局）',
+    badgeInfo.count === TOOL_COUNT &&
+      badgeInfo.withBadge === TOOL_COUNT &&
       badgeInfo.position === 'absolute' &&
       badgeInfo.pointerEvents === 'none' &&
       badgeInfo.size[0] === badgeInfo.ctrlSize[0] &&

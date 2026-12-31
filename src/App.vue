@@ -11,6 +11,7 @@ import SnapshotsDialog from './ui/SnapshotsDialog.vue'
 import LibraryPanel from './ui/LibraryPanel.vue'
 import HelpDialog from './ui/HelpDialog.vue'
 import PreferencesDialog from './ui/PreferencesDialog.vue'
+import CanvasBackgroundMenu from './ui/CanvasBackgroundMenu.vue'
 import Icon from './ui/Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './ui/context'
 import { setDesktopNotice, takeStartupDocument } from './desktop'
@@ -65,7 +66,11 @@ const hint = computed(() => {
     case 'diamond':
       return '拖拽绘制 · Shift 等比 · Alt 从中心'
     case 'frame':
-      return '拖拽创建画板 · 双击标题可重命名'
+      return '拖拽创建画板 · 双击标题重命名 · 双击框体进框（Esc 退出）'
+    case 'lasso':
+      return '套索选择：拖出自由闭合区域，中心落在区域内的元素被选中（Shift 加选）'
+    case 'bucket':
+      return '油漆桶：点元素改填充色；点空白处对闭合区域泛洪填充（可撤销）'
     case 'arrow':
     case 'line':
       return '拖拽绘制 · 单击可连续折线 · Enter 完成 · Esc 取消'
@@ -275,6 +280,8 @@ onBeforeUnmount(() => {
         <Icon name="fit" :size="16" />
       </button>
     </div>
+
+    <CanvasBackgroundMenu v-if="!readOnly" />
 
     <div class="hintbar">
       <span v-if="hint">{{ hint }}</span>

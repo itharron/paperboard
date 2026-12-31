@@ -26,6 +26,8 @@ const tools: ToolDef[] = [
   { tool: 'text', icon: 'type', label: '文本', key: 'T' },
   { tool: 'image', icon: 'image', label: '插入图片', key: 'I' },
   { tool: 'eraser', icon: 'eraser', label: '橡皮', key: 'E' },
+  { tool: 'lasso', icon: 'lasso', label: '套索选择', key: 'Q' },
+  { tool: 'bucket', icon: 'bucket', label: '油漆桶', key: 'B' },
   { tool: 'frame', icon: 'frame', label: '画板（frame）', key: 'F' },
   { tool: 'laser', icon: 'laser', label: '激光笔', key: 'K' },
 ]

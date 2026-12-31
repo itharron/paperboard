@@ -3,7 +3,6 @@ import { computed, inject } from 'vue'
 import Modal from './Modal.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
 import {
-  CANVAS_BACKGROUND_PRESETS,
   GRID_DENSITY_MAX,
   GRID_DENSITY_MIN,
   GRID_DENSITY_PRESETS,
@@ -19,10 +18,6 @@ const boardRef = inject(BOARD_KEY)!
 const snap = inject(SNAP_KEY)!
 
 const prefs = computed<Preferences>(() => snap.value!.prefs)
-const themeKey = computed(() => (snap.value?.theme === 'dark' ? 'dark' : 'light'))
-const bgPresets = computed(() => CANVAS_BACKGROUND_PRESETS[themeKey.value])
-const bgCurrent = computed(() => (themeKey.value === 'dark' ? prefs.value.backgroundDark : prefs.value.backgroundLight))
-const bgFromFile = computed(() => snap.value?.backgroundFromFile ?? false)
 
 const THEMES: { value: ThemePref; label: string }[] = [
   { value: 'light', label: '浅色' },
@@ -48,10 +43,6 @@ function setTheme(theme: ThemePref) {
   boardRef.value?.setThemePreference(theme)
 }
 
-function setBackground(color: string) {
-  boardRef.value?.setCanvasBackground(color)
-}
-
 function resetAll() {
   boardRef.value?.resetPreferences()
 }
@@ -66,33 +57,6 @@ function resetAll() {
         <button v-for="t in THEMES" :key="t.value" :class="{ 'is-active': prefs.theme === t.value }" @click="setTheme(t.value)">
           {{ t.label }}
         </button>
-      </div>
-    </div>
-
-    <div class="field">
-      <div class="field-label">
-        <span>画布底色</span>
-        <span v-if="bgFromFile" class="pref-tag">来自文件底色</span>
-      </div>
-      <div class="swatches">
-        <button
-          v-for="p in bgPresets"
-          :key="p.color"
-          class="swatch bg-swatch"
-          :class="{ 'is-active': !bgFromFile && bgCurrent === p.color }"
-          :style="{ background: p.color }"
-          :title="`${p.label} ${p.color}`"
-          @click="setBackground(p.color)"
-        ></button>
-      </div>
-      <div class="pref-row" style="margin-top: 6px">
-        <span class="pref-hint" style="margin: 0">当前 {{ snap?.background }}</span>
-        <button v-if="bgFromFile" class="btn small ghost" @click="boardRef?.resetCanvasBackground()">
-          恢复主题默认
-        </button>
-      </div>
-      <div class="pref-hint">
-        浅色与深色各记一套底色，切换主题时分别生效；新建画布默认跟随主题（{{ themeKey === 'dark' ? '深灰' : '纯白' }}）。
       </div>
     </div>
 

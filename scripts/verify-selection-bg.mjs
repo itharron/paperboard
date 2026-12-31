@@ -224,15 +224,30 @@ async function main() {
     dialogProbe ? `旧块=${dialogProbe.hasOldBlock}，提示=${dialogProbe.hasMovedHint}` : '未找到弹窗',
   )
   check(
-    '偏好新增「画布底色」预设（浅色 5 种）与「显示选中框」开关',
-    !!dialogProbe && dialogProbe.hasBgRow && dialogProbe.bgSwatches === 5 && dialogProbe.hasSelectionBoxSwitch,
-    dialogProbe ? `底色行=${dialogProbe.hasBgRow}，浅色预设 ${dialogProbe.bgSwatches} 个，选中框开关=${dialogProbe.hasSelectionBoxSwitch}` : '',
+    '画布底色已移出偏好弹窗（改由左下角独立按钮承载）',
+    !!dialogProbe && dialogProbe.hasBgRow === false && dialogProbe.bgSwatches === 0 && dialogProbe.hasSelectionBoxSwitch,
+    dialogProbe
+      ? `弹窗内底色行=${dialogProbe.hasBgRow}，底色色块 ${dialogProbe.bgSwatches} 个，选中框开关=${dialogProbe.hasSelectionBoxSwitch}`
+      : '',
   )
   await screenshot('24-prefs-dedup-bg')
 
   // 关闭弹窗。属性面板改为按工具/元素 schema 条件渲染：选择工具空选中不渲染绘制属性
   await evaluate(`document.querySelector('.dialog-header .icon-btn').click(); 1`)
   await sleep(350)
+  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await sleep(260)
+  const bgMenuProbe = await evaluate(`(() => {
+    const pop = document.querySelector('.bg-menu-pop')
+    return { presets: pop ? pop.querySelectorAll('.bg-swatch').length : 0 }
+  })()`)
+  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await sleep(160)
+  check(
+    '画布左下角独立底色按钮：点开直接是浅色 5 档色块',
+    !!bgMenuProbe && bgMenuProbe.presets === 5,
+    bgMenuProbe ? `预设 ${bgMenuProbe.presets} 个` : '未找到底色按钮',
+  )
   await evaluate('__paperboard.clearSelection(); __paperboard.setTool("selection"); 1')
   await sleep(200)
   const emptySelPanel = await evaluate(`({
@@ -287,23 +302,23 @@ async function main() {
   const bgDefault = await evaluate(
     '({ bg: __paperboard.snapshot().background, fromFile: __paperboard.snapshot().backgroundFromFile })',
   )
-  await evaluate(`__paperboard.onRequestUI?.({ type: 'prefs' }); 1`)
-  await sleep(400)
-  await evaluate(`document.querySelectorAll('.dialog .bg-swatch')[1].click(); 1`)
+  await evaluate(`document.querySelector('.bg-menu .bg-menu-btn').click(); 1`)
+  await sleep(250)
+  await evaluate(`document.querySelectorAll('.bg-menu-pop .bg-swatch')[1].click(); 1`)
   await sleep(250)
   const bgCream = await evaluate('__paperboard.snapshot().background')
   await screenshot('26-bg-cream')
   await evaluate(`__paperboard.setThemePreference('dark'); 1`)
   await sleep(300)
   const darkProbe = await evaluate(`(() => {
-    const dlg = document.querySelector('.dialog')
+    const pop = document.querySelector('.bg-menu-pop')
     return {
       bg: __paperboard.snapshot().background,
-      presets: dlg ? dlg.querySelectorAll('.bg-swatch').length : 0,
+      presets: pop ? pop.querySelectorAll('.bg-swatch').length : 0,
       accent: __paperboard.prefs.backgroundDark,
     }
   })()`)
-  await evaluate(`document.querySelectorAll('.dialog .bg-swatch')[1].click(); 1`)
+  await evaluate(`document.querySelectorAll('.bg-menu-pop .bg-swatch')[1].click(); 1`)
   await sleep(250)
   const bgDarkBlue = await evaluate('__paperboard.snapshot().background')
   await screenshot('27-bg-dark-blue')
@@ -330,21 +345,25 @@ async function main() {
   const fileBg = await evaluate(
     '({ bg: __paperboard.snapshot().background, fromFile: __paperboard.snapshot().backgroundFromFile })',
   )
-  await evaluate(`__paperboard.onRequestUI?.({ type: 'prefs' }); 1`)
-  await sleep(400)
+  await evaluate(`(() => {
+    if (!document.querySelector('.bg-menu-pop')) document.querySelector('.bg-menu .bg-menu-btn').click()
+    return 1
+  })()`)
+  await sleep(300)
   const fileTagUi = await evaluate(`(() => {
-    const dlg = document.querySelector('.dialog')
-    const text = dlg?.textContent ?? ''
-    const btn = [...dlg.querySelectorAll('button')].find((b) => b.textContent.includes('恢复主题默认'))
+    const pop = document.querySelector('.bg-menu-pop')
+    const text = pop?.textContent ?? ''
+    const btn = pop ? [...pop.querySelectorAll('button')].find((b) => b.textContent.includes('恢复主题默认')) : null
     return { tag: text.includes('来自文件底色'), hasReset: !!btn, resetText: btn?.textContent.trim() ?? '' }
   })()`)
   await screenshot('28-bg-from-file')
   await evaluate(`(() => {
-    const dlg = document.querySelector('.dialog')
-    const btn = [...dlg.querySelectorAll('button')].find((b) => b.textContent.includes('恢复主题默认'))
+    const pop = document.querySelector('.bg-menu-pop')
+    const btn = pop ? [...pop.querySelectorAll('button')].find((b) => b.textContent.includes('恢复主题默认')) : null
     btn?.click()
     return 1
   })()`)
+  await sleep(300)
   await sleep(300)
   const afterReset = await evaluate(
     '({ bg: __paperboard.snapshot().background, fromFile: __paperboard.snapshot().backgroundFromFile })',

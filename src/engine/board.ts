@@ -111,6 +111,8 @@ export type Tool =
   | 'text'
   | 'eraser'
   | 'laser'
+  | 'lasso'
+  | 'bucket'
   | 'frame'
   | 'image'
 
@@ -194,9 +196,18 @@ type Interaction =
   | { kind: 'marquee'; start: Point; current: Point; base: string[] }
   | { kind: 'erase'; last: Point; ids: Set<string>; before: ElementSnapshot[] }
   | { kind: 'laser'; trail: { points: Point[]; color: string; alpha: number } }
+  | { kind: 'lasso'; points: Point[]; base: string[] }
 
 const MIN_ZOOM = 0.1
 const MAX_ZOOM = 30
+
+/** #rgb / #rrggbb → [r, g, b]（泛洪填充用，非法值退回黑色） */
+function parseHexColor(color: string): [number, number, number] {
+  const hex = color.trim().replace('#', '')
+  const full = hex.length === 3 ? hex.split('').map((c) => c + c).join('') : hex
+  if (!/^[0-9a-f]{6}$/i.test(full)) return [30, 30, 30]
+  return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)]
+}
 /** 命中容差（屏幕像素）：要求「描边外 2px 不命中」，所以取 1.8 */
 const HIT_TOLERANCE_PX = 1.8
 /** 吸附高亮的淡出时长 */
@@ -221,6 +232,8 @@ export class Board {
   eraserMode: EraserMode = 'element'
   library: LibraryItem[] = []
   laserTrails: { points: Point[]; color: string; alpha: number }[] = []
+  /** 双击进入的框（框内模式），Esc 或双击框外退出 */
+  activeFrameId: string | null = null
 
   /** 吸附命中高亮（无参考线时的反馈） */
   private snapFlash: { ids: string[]; at: number } | null = null
@@ -518,6 +531,13 @@ export class Board {
           }
         : null
     overlay.laser = this.laserTrails
+    overlay.lasso = this.interaction?.kind === 'lasso' ? this.interaction.points : null
+    overlay.activeFrame = this.activeFrameId
+      ? (() => {
+          const f = this.scene.get(this.activeFrameId!)
+          return f ? getElementBounds(f) : null
+        })()
+      : null
     overlay.eraserPoint =
       this.tool === 'eraser' && !this.readOnly
         ? { x: this.lastPointerScene[0], y: this.lastPointerScene[1], radius: 10 }
@@ -1590,6 +1610,12 @@ export class Board {
       case 'laser':
         this.startLaser(sceneX, sceneY)
         break
+      case 'lasso':
+        this.startLasso(sceneX, sceneY)
+        break
+      case 'bucket':
+        this.paintAt(sceneX, sceneY, sx, sy)
+        break
       case 'image':
         void this.pickAndInsertImage()
         this.setTool('selection')
@@ -1620,14 +1646,21 @@ export class Board {
           return
         }
         if (handle) {
+          // 拖框的手柄时把框内元素一起缩放
+          const resizeIds = this.withFrameChildren(
+            selected.filter((el) => !el.locked).map((el) => el.id),
+          )
           this.interaction = {
             kind: 'resize',
             handle,
             frame,
-            originals: selected.filter((el) => !el.locked).map((el) => deepClone(el)),
+            originals: resizeIds
+              .map((id) => this.scene.get(id))
+              .filter((el): el is PbElement => !!el && !el.locked)
+              .map((el) => deepClone(el)),
           }
-          this.beginIx('缩放', selected.map((el) => el.id))
-          this.animatedIds = new Set(selected.map((el) => el.id))
+          this.beginIx('缩放', resizeIds)
+          this.animatedIds = new Set(resizeIds)
           this.requestStaticRender()
           return
         }
@@ -1789,6 +1822,212 @@ export class Board {
     this.scheduleFrame()
   }
 
+  private startLasso(sceneX: number, sceneY: number) {
+    this.interaction = {
+      kind: 'lasso',
+      points: [[sceneX, sceneY]],
+      base: [...this.selection],
+    }
+    this.requestRender()
+  }
+
+  /** 射线法：点是否落在多边形内 */
+  private pointInPolygon(x: number, y: number, poly: Point[]): boolean {
+    let inside = false
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [xi, yi] = poly[i]
+      const [xj, yj] = poly[j]
+      const crosses = yi > y !== yj > y
+      if (!crosses) continue
+      const crossX = ((xj - xi) * (y - yi)) / (yj - yi || 1e-9) + xi
+      if (x < crossX) inside = !inside
+    }
+    return inside
+  }
+
+  /** 套索松手：元素中心落在多边形内即被圈中（与矩形框选的「完全包住」规则互补） */
+  private finishLasso(ix: Extract<Interaction, { kind: 'lasso' }>) {
+    const ids = new Set<string>(ix.base)
+    if (ix.points.length >= 3) {
+      for (const el of this.scene.elements) {
+        if (el.isDeleted) continue
+        const c = elementCenter(el)
+        if (!this.pointInPolygon(c[0], c[1], ix.points)) continue
+        for (const id of this.expandGroupIds(el.id)) ids.add(id)
+      }
+    }
+    this.selectionRevealed = true
+    this.setSelection([...ids])
+    this.requestStaticRender()
+  }
+
+  /** 命中包含该点的最上层框 */
+  private frameAtPoint(x: number, y: number): PbElement | null {
+    let hit: PbElement | null = null
+    for (const el of this.scene.elements) {
+      if (el.type !== 'frame' || el.isDeleted) continue
+      if (x < el.x || y < el.y || x > el.x + el.width || y > el.y + el.height) continue
+      hit = el
+    }
+    return hit
+  }
+
+  /** 按「元素中心落在哪个框内」维护 frameId，移出框外自动解除归属 */
+  private syncFrameMembership(ids: Iterable<string>) {
+    for (const id of ids) {
+      const el = this.scene.get(id)
+      if (!el || el.type === 'frame' || el.locked) continue
+      const c = elementCenter(el)
+      const frame = this.frameAtPoint(c[0], c[1])
+      const next = frame ? frame.id : null
+      if (el.frameId !== next) {
+        el.frameId = next
+        el.versionNonce = newVersionNonce()
+      }
+    }
+  }
+
+  /** 双击进框：视图缩放到框，进入框内模式（Esc 或双击框外退出） */
+  enterFrame(id: string) {
+    const frame = this.scene.get(id)
+    if (!frame || frame.type !== 'frame') return
+    this.activeFrameId = id
+    this.selection.clear()
+    this.hoverId = null
+    this.fitBounds(getElementBounds(frame), 80)
+    this.requestStaticRender()
+    this.notify()
+  }
+
+  exitFrame() {
+    if (!this.activeFrameId) return
+    this.activeFrameId = null
+    this.requestStaticRender()
+    this.notify()
+  }
+
+  /** 油漆桶：有选中（或点中元素）时改填充属性，否则对闭合区域做扫描线泛洪 */
+  private paintAt(sceneX: number, sceneY: number, sx: number, sy: number) {
+    const color =
+      this.style.backgroundColor === 'transparent' ? this.style.strokeColor : this.style.backgroundColor
+    const targets = this.selection.size
+      ? this.getSelected().filter((el) => !el.locked && el.type !== 'frame')
+      : (() => {
+          const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+            threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
+          })
+          return hit && hit.type !== 'frame' && !hit.locked ? [hit] : []
+        })()
+    if (targets.length) {
+      this.change('填充颜色', targets.map((el) => el.id), () => {
+        for (const el of targets) {
+          el.backgroundColor = color
+          el.fillStyle = this.style.fillStyle
+          el.versionNonce = newVersionNonce()
+        }
+      })
+      this.requestStaticRender()
+      return
+    }
+    this.floodFill(sx, sy, color)
+  }
+
+  /** 对静止层做扫描线泛洪，把闭合区域填成一张位图元素（可撤销） */
+  private floodFill(sx: number, sy: number, color: string) {
+    const canvas = this.renderer.staticCanvas
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return
+    const dpr = this.renderer.dpr || 1
+    const w = canvas.width
+    const h = canvas.height
+    const px = Math.round(sx * dpr)
+    const py = Math.round(sy * dpr)
+    if (px < 1 || py < 1 || px >= w - 1 || py >= h - 1) return
+    const img = ctx.getImageData(0, 0, w, h)
+    const data = img.data
+    const seed = (py * w + px) * 4
+    const sr = data[seed]
+    const sg = data[seed + 1]
+    const sb = data[seed + 2]
+    const sa = data[seed + 3]
+    const tol = 26
+    const near = (i: number) =>
+      Math.abs(data[i] - sr) <= tol &&
+      Math.abs(data[i + 1] - sg) <= tol &&
+      Math.abs(data[i + 2] - sb) <= tol &&
+      Math.abs(data[i + 3] - sa) <= tol
+    const visited = new Uint8Array(w * h)
+    const mask = new Uint8Array(w * h)
+    let minX = w
+    let minY = h
+    let maxX = -1
+    let maxY = -1
+    const queue: number[] = [py * w + px]
+    while (queue.length) {
+      const p = queue.pop()!
+      if (visited[p]) continue
+      const y = (p / w) | 0
+      const x = p - y * w
+      if (!near((y * w + x) * 4)) {
+        visited[p] = 1
+        continue
+      }
+      let x1 = x
+      while (x1 > 0 && !visited[y * w + x1 - 1] && near((y * w + x1 - 1) * 4)) x1--
+      let x2 = x
+      while (x2 < w - 1 && !visited[y * w + x2 + 1] && near((y * w + x2 + 1) * 4)) x2++
+      for (let xi = x1; xi <= x2; xi++) {
+        const q = y * w + xi
+        visited[q] = 1
+        mask[q] = 1
+      }
+      if (x1 < minX) minX = x1
+      if (x2 > maxX) maxX = x2
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+      for (const ny of [y - 1, y + 1]) {
+        if (ny < 0 || ny >= h) continue
+        for (let xi = x1; xi <= x2; xi++) {
+          const q = ny * w + xi
+          if (!visited[q] && near((ny * w + xi) * 4)) queue.push(q)
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return
+
+    const bw = maxX - minX + 1
+    const bh = maxY - minY + 1
+    const out = document.createElement('canvas')
+    out.width = bw
+    out.height = bh
+    const octx = out.getContext('2d')
+    if (!octx) return
+    const outImg = octx.createImageData(bw, bh)
+    const [cr, cg, cb] = parseHexColor(color)
+    const alpha = Math.round((Math.max(1, Math.min(100, this.style.opacity)) / 100) * 255)
+    for (let y = 0; y < bh; y++) {
+      for (let x = 0; x < bw; x++) {
+        if (!mask[(y + minY) * w + (x + minX)]) continue
+        const o = (y * bw + x) * 4
+        outImg.data[o] = cr
+        outImg.data[o + 1] = cg
+        outImg.data[o + 2] = cb
+        outImg.data[o + 3] = alpha
+      }
+    }
+    octx.putImageData(outImg, 0, 0)
+    const dataURL = out.toDataURL('image/png')
+    const fileId = nanoid('file-')
+    this.scene.files[fileId] = { id: fileId, mimeType: 'image/png', dataURL, created: Date.now() }
+    const scale = this.viewport.zoom * dpr
+    const x0 = minX / scale - this.viewport.scrollX
+    const y0 = minY / scale - this.viewport.scrollY
+    const el = newImageElement(fileId, x0, y0, bw / scale, bh / scale)
+    this.change('油漆桶填充', [el.id], () => this.scene.add(el))
+    this.renderer.clearCache()
+    this.requestStaticRender()
+  }
+
   private onPointerMove = (e: PointerEvent) => {
     const [sx, sy] = this.screenFromEvent(e)
     const [sceneX, sceneY] = this.toScene(sx, sy)
@@ -1879,6 +2118,16 @@ export class Board {
       case 'laser': {
         if (ix.trail.points.length < 3000) ix.trail.points.push([sceneX, sceneY])
         this.scheduleFrame()
+        break
+      }
+      case 'lasso': {
+        const pts = ix.points
+        const last = pts[pts.length - 1]
+        // 抽稀，避免手抖产生过多点
+        if (!last || Math.hypot(sceneX - last[0], sceneY - last[1]) * this.viewport.zoom > 2) {
+          if (pts.length < 4000) pts.push([sceneX, sceneY])
+        }
+        this.requestRender()
         break
       }
     }
@@ -2261,6 +2510,8 @@ export class Board {
         for (const id of affected) this.animatedIds.add(id)
         this.scene.touch()
         this.commitIx()
+        // 拖进/拖出框时更新归属
+        if (ix.kind === 'drag') this.syncFrameMembership([...movingIds])
         this.animatedIds.clear()
         this.requestStaticRender()
         break
@@ -2292,6 +2543,10 @@ export class Board {
       }
       case 'laser': {
         this.scheduleFrame()
+        break
+      }
+      case 'lasso': {
+        this.finishLasso(ix)
         break
       }
     }
@@ -2335,6 +2590,8 @@ export class Board {
     }
 
     if (el.type === 'freedraw') this.taperFreedraw(el)
+    // 新建元素落在哪个框里就归属哪个框
+    this.syncFrameMembership([el.id])
     this.commitIx()
     this.animatedIds.clear()
     this.requestStaticRender()
@@ -2491,7 +2748,7 @@ export class Board {
       if (hit.type === 'text') {
         this.startTextEditing(hit.id, false)
       } else if (hit.type === 'frame') {
-        // 双击 frame 标题可重命名
+        // 双击标题改名字，双击框体进入框内
         const frameLocalY = sceneY - hit.y
         if (frameLocalY < 0) {
           const name = window.prompt('画板名称', hit.name ?? '画板')
@@ -2501,8 +2758,16 @@ export class Board {
               hit.versionNonce = newVersionNonce()
             })
           }
+        } else {
+          this.enterFrame(hit.id)
         }
       }
+      return
+    }
+    // 空白处双击：先看是不是落在某个框内（框体本身不参与命中，这里按几何判定进框）
+    const insideFrame = this.frameAtPoint(sceneX, sceneY)
+    if (insideFrame) {
+      this.enterFrame(insideFrame.id)
       return
     }
     // 空白处双击 → 新建文本
@@ -2725,6 +2990,12 @@ export class Board {
       case 'k':
         this.activateTool('laser')
         return
+      case 'q':
+        this.activateTool('lasso')
+        return
+      case 'b':
+        this.activateTool('bucket')
+        return
       case 'i':
         void this.pickAndInsertImage()
         return
@@ -2746,6 +3017,10 @@ export class Board {
         }
         if (this.selection.size) {
           this.clearSelection()
+          return
+        }
+        if (this.activeFrameId) {
+          this.exitFrame()
           return
         }
         this.setTool('selection')

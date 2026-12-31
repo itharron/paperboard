@@ -38,6 +38,10 @@ export interface Overlay {
   selectionFrame: SelectionFrame | null
   showHandles: boolean
   marquee: Bounds | null
+  /** 套索选择中的自由多边形（场景坐标） */
+  lasso: Point[] | null
+  /** 双击进入框内时高亮的框 */
+  activeFrame: Bounds | null
   snapLines: SnapLine[]
   /** 吸附命中时被对齐元素的浅色高亮（约 120ms 淡出） */
   snapHighlight: { rects: Bounds[]; alpha: number } | null
@@ -52,6 +56,8 @@ export function emptyOverlay(): Overlay {
     selectionFrame: null,
     showHandles: false,
     marquee: null,
+    lasso: null,
+    activeFrame: null,
     snapLines: [],
     snapHighlight: null,
     laser: [],
@@ -544,6 +550,42 @@ export class Renderer {
       ctx.strokeStyle = accent
       ctx.lineWidth = 1
       ctx.strokeRect(p1.x + 0.5, p1.y + 0.5, p2.x - p1.x, p2.y - p1.y)
+      ctx.restore()
+    }
+
+    // 套索选择的多边形
+    if (overlay.lasso && overlay.lasso.length > 1) {
+      ctx.save()
+      ctx.beginPath()
+      overlay.lasso.forEach((p, i) => {
+        const s = this.toScreen({ x: p[0], y: p[1] }, viewport)
+        if (i === 0) ctx.moveTo(s.x, s.y)
+        else ctx.lineTo(s.x, s.y)
+      })
+      ctx.closePath()
+      ctx.fillStyle = themeColor('#a5d8ff', config.theme)
+      ctx.globalAlpha = 0.14
+      ctx.fill()
+      ctx.globalAlpha = 1
+      ctx.strokeStyle = accent
+      ctx.lineWidth = 1.5
+      ctx.setLineDash([5, 4])
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.restore()
+    }
+
+    // 双击进入的框：高亮边框
+    if (overlay.activeFrame) {
+      const b = overlay.activeFrame
+      const p1 = this.toScreen({ x: b.minX, y: b.minY }, viewport)
+      const p2 = this.toScreen({ x: b.maxX, y: b.maxY }, viewport)
+      ctx.save()
+      ctx.strokeStyle = accent
+      ctx.lineWidth = 2
+      ctx.setLineDash([6, 4])
+      ctx.strokeRect(p1.x - 1, p1.y - 1, p2.x - p1.x + 2, p2.y - p1.y + 2)
+      ctx.setLineDash([])
       ctx.restore()
     }
 
