@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, provide, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
 import { Board, type BoardSnapshot } from './engine/board'
 import TopBar from './ui/TopBar.vue'
 import Toolbar from './ui/Toolbar.vue'
@@ -10,11 +10,12 @@ import ShareDialog from './ui/ShareDialog.vue'
 import SnapshotsDialog from './ui/SnapshotsDialog.vue'
 import LibraryPanel from './ui/LibraryPanel.vue'
 import HelpDialog from './ui/HelpDialog.vue'
+import PreferencesDialog from './ui/PreferencesDialog.vue'
 import Icon from './ui/Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './ui/context'
 import type { Theme } from './engine/types'
 
-type DialogName = 'export' | 'share' | 'snapshots' | 'library' | 'help' | 'command'
+type DialogName = 'export' | 'share' | 'snapshots' | 'library' | 'help' | 'command' | 'prefs'
 
 const host = ref<HTMLDivElement | null>(null)
 const boardRef = shallowRef<Board | null>(null)
@@ -32,6 +33,7 @@ let resizeObserver: ResizeObserver | null = null
 let toastTimer = 0
 
 const theme = computed<Theme>(() => snap.value?.theme ?? 'light')
+const showStats = computed(() => snap.value?.prefs.showStats ?? true)
 const readOnly = computed(() => snap.value?.readOnly ?? false)
 const tool = computed(() => snap.value?.tool ?? 'selection')
 const showStylePanel = computed(() => {
@@ -77,19 +79,28 @@ function showToast(message: string, isError = false) {
   toastTimer = window.setTimeout(() => (toastMessage.value = ''), 2600)
 }
 
-function applyTheme(next: Theme) {
-  boardRef.value?.setTheme(next)
-  document.documentElement.classList.toggle('dark', next === 'dark')
-  try {
-    localStorage.setItem('paperboard:theme', next)
-  } catch {
-    /* ignore */
-  }
+function toggleTheme() {
+  boardRef.value?.toggleThemePreference()
 }
 
-function toggleTheme() {
-  applyTheme(theme.value === 'dark' ? 'light' : 'dark')
-}
+/** 主题解析结果（含跟随系统）由引擎给出，这里只同步到 DOM */
+watch(
+  () => snap.value?.theme,
+  (next) => {
+    if (!next) return
+    document.documentElement.classList.toggle('dark', next === 'dark')
+  },
+  { immediate: true },
+)
+
+/** 减少动效：全局关掉过渡动画 */
+watch(
+  () => snap.value?.prefs.reduceMotion,
+  (reduce) => {
+    document.documentElement.classList.toggle('reduce-motion', !!reduce)
+  },
+  { immediate: true },
+)
 
 async function importShared() {
   const board = boardRef.value
@@ -157,27 +168,18 @@ onMounted(async () => {
   resizeObserver = new ResizeObserver(() => board.resizeCanvas())
   resizeObserver.observe(host.value!)
 
-  let themeToUse: Theme = 'light'
-  try {
-    const saved = localStorage.getItem('paperboard:theme')
-    if (saved === 'dark') themeToUse = 'dark'
-  } catch {
-    /* ignore */
-  }
-
+  // 主题、图案、默认样式等偏好由引擎在构造时从 localStorage 载入并持久化
   const shared = board.readShareHash(window.location.hash)
   if (shared) {
     board.loadDocument(shared, { resetViewport: true })
     board.setReadOnly(true)
     shareMode.value = true
-    if (shared.appState.theme === 'dark') themeToUse = 'dark'
   } else {
     const restored = await board.loadFromStorage()
     if (!restored) {
       showToast('欢迎，按 R 画矩形、Ctrl+K 打开命令面板')
     }
   }
-  applyTheme(themeToUse)
   board.resizeCanvas()
 
   window.addEventListener('beforeunload', onBeforeUnload)
@@ -226,7 +228,7 @@ onBeforeUnmount(() => {
       <button class="btn small" @click="importShared">导入到我的画布</button>
     </div>
 
-    <div class="zoombar panel">
+    <div v-if="showStats" class="zoombar panel">
       <button class="icon-btn" style="width: 28px; height: 28px" title="缩小" @click="boardRef?.zoomOut()">
         <Icon name="minus" :size="16" />
       </button>
@@ -249,7 +251,7 @@ onBeforeUnmount(() => {
           class="icon-btn"
           style="width: 24px; height: 24px"
           :class="{ 'is-active': snap?.snapEnabled }"
-          :title="snap?.snapEnabled ? '智能吸附：开（拖拽时按 Ctrl 临时关闭）' : '智能吸附：关'"
+          :title="snap?.snapEnabled ? '智能吸附：开（拖拽时按住 Alt 临时关闭）' : '智能吸附：关'"
           @click="boardRef?.setSnapEnabled(!snap?.snapEnabled)"
         >
           <Icon name="magnet" :size="14" />
@@ -264,8 +266,8 @@ onBeforeUnmount(() => {
           {{ snap?.eraserMode === 'element' ? '按元素擦除' : '按笔迹擦除' }}
         </button>
       </span>
-      <span v-if="snap" style="opacity: 0.7">{{ snap.elementCount }} 元素</span>
-      <span v-if="snap && snap.elementCount" style="opacity: 0.45" title="静止层重绘耗时 / 可见元素数">
+      <span v-if="snap && showStats" style="opacity: 0.7">{{ snap.elementCount }} 元素</span>
+      <span v-if="snap && showStats && snap.elementCount" style="opacity: 0.45" title="静止层重绘耗时 / 可见元素数">
         {{ snap.stats.drawn }}/{{ snap.stats.visible }} · {{ snap.stats.ms.toFixed(1) }}ms
       </span>
     </div>
@@ -282,6 +284,7 @@ onBeforeUnmount(() => {
     <SnapshotsDialog v-if="dialog === 'snapshots'" @close="dialog = null" />
     <HelpDialog v-if="dialog === 'help'" @close="dialog = null" />
     <LibraryPanel v-if="dialog === 'library'" @close="dialog = null" />
+    <PreferencesDialog v-if="dialog === 'prefs'" @close="dialog = null" />
 
     <div v-if="toastMessage" class="toast" :class="{ 'is-error': toastIsError }">{{ toastMessage }}</div>
   </div>

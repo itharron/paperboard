@@ -10,7 +10,7 @@ export interface Action {
 
 export interface ActionContext {
   board: Board
-  openDialog: (name: 'export' | 'share' | 'snapshots' | 'help' | 'library') => void
+  openDialog: (name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'prefs') => void
   toggleTheme: () => void
   toast: (message: string) => void
 }
@@ -85,7 +85,7 @@ export function buildActions(ctx: ActionContext): Action[] {
     { id: 'zoom-reset', label: '重置缩放 100%', group: '视图', keys: 'Ctrl+0', run: () => board.resetZoom() },
     { id: 'zoom-fit', label: '适应画布', group: '视图', keys: 'Shift+1', run: () => board.zoomToFit() },
     { id: 'zoom-selection', label: '缩放到选区', group: '视图', keys: 'Shift+2', run: () => board.zoomToSelection() },
-    { id: 'grid', label: '切换网格背景', group: '视图', keys: "Ctrl+'", run: () => board.cycleGridMode() },
+    { id: 'grid', label: '切换背景图案（无/点阵/细网格/粗网格/等距/横线）', group: '视图', keys: "Ctrl+'", run: () => board.cyclePattern() },
     { id: 'theme', label: '切换深色/浅色主题', group: '视图', run: () => ctx.toggleTheme() },
     { id: 'snap', label: '开启/关闭智能吸附', group: '视图', run: () => board.setSnapEnabled(!board.snapEnabled) },
     {
@@ -102,6 +102,13 @@ export function buildActions(ctx: ActionContext): Action[] {
     { id: 'share', label: '生成只读分享链接', group: '文件', run: () => ctx.openDialog('share') },
     { id: 'snapshots', label: '版本快照', group: '文件', run: () => ctx.openDialog('snapshots') },
     { id: 'library', label: '图形库', group: '文件', run: () => ctx.openDialog('library') },
+    { id: 'prefs', label: '偏好设置（主题 / 图案 / 吸附 / 默认样式 / 导出）', group: '设置', keys: 'Ctrl+,', run: () => ctx.openDialog('prefs') },
+    {
+      id: 'sticky',
+      label: '粘滞工具开关（画完不弹回选择）',
+      group: '设置',
+      run: () => board.setStickyTool(!board.stickyTool),
+    },
     { id: 'help', label: '快捷键与帮助', group: '帮助', run: () => ctx.openDialog('help') },
     {
       id: 'test-perf',

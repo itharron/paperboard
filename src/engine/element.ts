@@ -14,6 +14,8 @@ export const DEFAULT_STYLE: ElementStyle = {
   fontFamily: 1,
   textAlign: 'left',
   roundness: null,
+  startArrowhead: 'none',
+  endArrowhead: 'arrow',
 }
 
 export const STROKE_PALETTE = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00']
@@ -107,7 +109,11 @@ export function newLinearElement(type: 'line' | 'arrow', style: ElementStyle, st
   el.height = 0
   el.roundness = null
   if (type === 'arrow') {
-    el.roundness = null
+    el.startArrowhead = style.startArrowhead
+    el.endArrowhead = style.endArrowhead
+  } else {
+    el.startArrowhead = 'none'
+    el.endArrowhead = 'none'
   }
   return el
 }
@@ -115,6 +121,8 @@ export function newLinearElement(type: 'line' | 'arrow', style: ElementStyle, st
 export function newFreedrawElement(style: ElementStyle, start: Point): PbElement {
   const el = baseElement('freedraw', style, start[0], start[1])
   el.points = [[0, 0]]
+  el.pressures = [1]
+  el.simulatePressure = false
   el.fillStyle = 'solid'
   el.backgroundColor = 'transparent'
   el.roundness = null
@@ -231,6 +239,10 @@ export function normalizeElement(raw: Partial<PbElement>): PbElement {
     textAlign: raw.textAlign ?? style.textAlign,
     points: Array.isArray(raw.points) ? (raw.points as Point[]) : [],
     roundness: raw.roundness ?? null,
+    pressures: Array.isArray(raw.pressures) ? raw.pressures.map((p) => Number(p) || 1) : undefined,
+    simulatePressure: !!raw.simulatePressure,
+    startArrowhead: raw.startArrowhead ?? null,
+    endArrowhead: raw.endArrowhead ?? null,
     frameId: raw.frameId ?? null,
     locked: !!raw.locked,
     fileId: raw.fileId,

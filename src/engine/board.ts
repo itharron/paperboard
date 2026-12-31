@@ -77,7 +77,25 @@ import {
 import { TextEditor } from './textEditor'
 import { createBuiltinLibrary, parseLibraryFile, serializeLibrary, type LibraryItem } from './library'
 import { naturalTextWidth } from './text'
-import type { AppStateDoc, Bounds, ElementStyle, PbElement, Point, Theme, Viewport } from './types'
+import {
+  DEFAULT_PREFS,
+  loadPreferences,
+  normalizePreferences,
+  savePreferences,
+  systemPrefersDark,
+  type Preferences,
+} from './prefs'
+import type {
+  AppStateDoc,
+  BackgroundPattern,
+  Bounds,
+  ElementStyle,
+  PbElement,
+  Point,
+  Theme,
+  ThemePref,
+  Viewport,
+} from './types'
 
 export type Tool =
   | 'selection'
@@ -104,6 +122,7 @@ export type UIRequestType =
   | 'help'
   | 'library'
   | 'snapshots'
+  | 'prefs'
   | 'error'
 
 export interface UIRequest {
@@ -118,7 +137,8 @@ export interface BoardSnapshot {
   style: ElementStyle
   zoom: number
   theme: Theme
-  gridMode: number
+  pattern: BackgroundPattern
+  density: number
   canUndo: boolean
   canRedo: boolean
   undoLabel: string
@@ -135,7 +155,10 @@ export interface BoardSnapshot {
   lockedSelected: boolean
   stats: { visible: number; drawn: number; ms: number }
   savedAt: number | null
+  prefs: Preferences
 }
+
+type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] }
 
 type Interaction =
   | { kind: 'pan'; startScreen: Point; startScroll: { scrollX: number; scrollY: number } }
@@ -164,9 +187,12 @@ type Interaction =
   | { kind: 'erase'; last: Point; ids: Set<string>; before: ElementSnapshot[] }
   | { kind: 'laser'; trail: { points: Point[]; color: string; alpha: number } }
 
-const GRID_MODES = [0, 1, 2]
 const MIN_ZOOM = 0.1
 const MAX_ZOOM = 30
+/** 命中容差（屏幕像素）：要求「描边外 2px 不命中」，所以取 1.8 */
+const HIT_TOLERANCE_PX = 1.8
+/** 吸附高亮的淡出时长 */
+const SNAP_FLASH_MS = 120
 
 export class Board {
   container: HTMLElement
@@ -177,15 +203,23 @@ export class Board {
   viewport: Viewport = { scrollX: 0, scrollY: 0, zoom: 1 }
   tool: Tool = 'selection'
   previousTool: Tool = 'selection'
+  /** 「同快捷键反向切换」用的上一个工具槽位 */
+  swapTool: Tool = 'selection'
   selection = new Set<string>()
   style: ElementStyle = { ...DEFAULT_STYLE }
   theme: Theme = 'light'
-  gridMode = 1
+  prefs: Preferences = DEFAULT_PREFS
   readOnly = false
-  snapEnabled = true
   eraserMode: EraserMode = 'element'
   library: LibraryItem[] = []
   laserTrails: { points: Point[]; color: string; alpha: number }[] = []
+
+  /** 吸附命中高亮（无参考线时的反馈） */
+  private snapFlash: { ids: string[]; at: number } | null = null
+  /** 本次拖拽计算出的完整参考线（显示方式由 guide 设置裁剪） */
+  private rawSnapLines: SnapLine[] = []
+  /** 自由笔速度/方向状态 */
+  private penState: { lastT: number; lastSpeed: number; lastP: number; lastAngle: number } | null = null
 
   editingTextId: string | null = null
   private editingFixedWidth = false
@@ -224,6 +258,12 @@ export class Board {
     this.container = container
     this.renderer = new Renderer(container)
     this.library = createBuiltinLibrary()
+    // 偏好先上身，再建文本编辑器/事件，保证首帧就用用户的图案与默认样式
+    this.prefs = loadPreferences()
+    const prefTheme = this.prefs.theme
+    this.theme = prefTheme === 'system' ? (systemPrefersDark() ? 'dark' : 'light') : prefTheme
+    this.applyPreferences()
+    this.attachSystemThemeListener()
     this.renderer.onImageLoaded = () => {
       this.renderer.clearCache()
       this.requestStaticRender()
@@ -275,7 +315,8 @@ export class Board {
       style: { ...this.style },
       zoom: this.viewport.zoom,
       theme: this.theme,
-      gridMode: this.gridMode,
+      pattern: this.prefs.pattern,
+      density: this.prefs.gridDensity,
       canUndo: this.history.canUndo,
       canRedo: this.history.canRedo,
       undoLabel: this.history.undoLabel,
@@ -283,7 +324,7 @@ export class Board {
       editing: !!this.editingTextId,
       readOnly: this.readOnly,
       elementCount: this.scene.count(),
-      snapEnabled: this.snapEnabled,
+      snapEnabled: this.prefs.snap.enabled,
       eraserMode: this.eraserMode,
       hasSelection: selected.length > 0,
       onlyTextSelected: selected.length > 0 && selected.every((el) => el.type === 'text'),
@@ -292,6 +333,11 @@ export class Board {
       lockedSelected: selected.length > 0 && selected.every((el) => el.locked),
       stats: { ...this.renderer.lastStaticStats },
       savedAt: this.lastSavedAt,
+      prefs: {
+        ...this.prefs,
+        snap: { ...this.prefs.snap },
+        defaultStyle: { ...this.prefs.defaultStyle },
+      },
     }
   }
 
@@ -300,8 +346,10 @@ export class Board {
   private config(): RenderConfig {
     return {
       theme: this.theme,
-      gridMode: this.gridMode,
+      pattern: this.prefs.pattern,
+      density: this.prefs.gridDensity,
       background: themeColor('#ffffff', this.theme),
+      reduceMotion: this.prefs.reduceMotion,
     }
   }
 
@@ -312,6 +360,23 @@ export class Board {
 
   requestRender() {
     this.scheduleFrame()
+  }
+
+  /** 同步立即重绘（调试与自动化用：窗口被遮挡时 rAF 会被节流） */
+  forceRender() {
+    this.needsStatic = true
+    this.paint()
+  }
+
+  private paint() {
+    if (this.editingTextId) this.animatedIds.add(this.editingTextId)
+    const config = this.config()
+    if (this.needsStatic) {
+      this.needsStatic = false
+      this.renderer.renderStatic(this.scene, this.viewport, config, this.animatedIds, this.editingTextId)
+    }
+    this.renderer.renderDynamic(this.scene, this.viewport, config, this.animatedIds, this.buildOverlay())
+    this.notify()
   }
 
   private scheduleFrame() {
@@ -327,8 +392,13 @@ export class Board {
     const dt = this.lastFrameAt ? Math.min(now - this.lastFrameAt, 100) : 16
     this.lastFrameAt = now
     if (this.interaction?.kind !== 'laser' && this.laserTrails.length) {
-      for (const trail of this.laserTrails) trail.alpha -= dt / 700
-      this.laserTrails = this.laserTrails.filter((t) => t.alpha > 0)
+      if (this.prefs.reduceMotion) {
+        // 减少动效：不淡出，松手后直接消失
+        this.laserTrails = []
+      } else {
+        for (const trail of this.laserTrails) trail.alpha -= dt / 700
+        this.laserTrails = this.laserTrails.filter((t) => t.alpha > 0)
+      }
     }
     const overlay = this.buildOverlay()
     const config = this.config()
@@ -338,7 +408,7 @@ export class Board {
       this.notify()
     }
     this.renderer.renderDynamic(this.scene, this.viewport, config, this.animatedIds, overlay)
-    if (this.laserTrails.length || this.interaction) this.scheduleFrame()
+    if (this.laserTrails.length || this.interaction || overlay.snapHighlight) this.scheduleFrame()
   }
 
   private buildOverlay(): Overlay {
@@ -348,6 +418,44 @@ export class Board {
     overlay.showHandles =
       !!selected.length && this.tool === 'selection' && !this.readOnly && !this.editingTextId
     overlay.editingTextId = this.editingTextId
+    // 参考线三档：关闭 / 鼠标附近约 40px 短线段 / 完整贯穿线
+    const guide = this.prefs.snap.guide
+    if (guide === 'off' || !this.rawSnapLines.length) {
+      overlay.snapLines = []
+    } else if (guide === 'full') {
+      overlay.snapLines = this.rawSnapLines
+    } else {
+      const half = 20 / this.viewport.zoom
+      overlay.snapLines = this.rawSnapLines.map((line) => {
+        const center =
+          line.orientation === 'v'
+            ? this.lastPointerScene[1]
+            : this.lastPointerScene[0]
+        return {
+          ...line,
+          from: center - half,
+          to: center + half,
+        }
+      })
+    }
+    // 吸附命中高亮（120ms 淡出；减少动效时保持不闪）
+    if (this.snapFlash) {
+      const age = performance.now() - this.snapFlash.at
+      const alpha = this.prefs.reduceMotion ? 0.65 : 1 - age / SNAP_FLASH_MS
+      if (alpha <= 0) {
+        this.snapFlash = null
+        overlay.snapHighlight = null
+      } else {
+        const rects: Bounds[] = []
+        for (const id of this.snapFlash.ids) {
+          const el = this.scene.get(id)
+          if (el) rects.push(getElementBounds(el, 2))
+        }
+        overlay.snapHighlight = rects.length ? { rects, alpha } : null
+      }
+    } else {
+      overlay.snapHighlight = null
+    }
     overlay.hoverBounds =
       this.hoverId && !this.selection.has(this.hoverId)
         ? (() => {
@@ -483,6 +591,8 @@ export class Board {
       fontFamily: el.fontFamily,
       textAlign: el.textAlign,
       roundness: el.roundness ?? null,
+      startArrowhead: el.startArrowhead ?? 'none',
+      endArrowhead: el.endArrowhead ?? 'none',
     }
   }
 
@@ -516,14 +626,31 @@ export class Board {
     if (this.readOnly) return
     this.commitTextEditing()
     this.finishPendingLinear(true)
+    if (tool !== this.tool) this.swapTool = this.tool
     if (tool !== 'selection') this.previousTool = this.tool
     this.tool = tool
-    this.overlay.snapLines = []
+    this.overlay.snapLines = []; this.rawSnapLines = []
     this.updateCursor()
     this.requestRender()
     this.notify()
   }
 
+  /**
+   * 快捷键触发的工具切换：同一工具再次按下则退回切换前的工具，
+   * 形成两个工具之间来回跳（R → 矩形，再 R → 选择，再 R → 矩形）。
+   */
+  private activateTool(tool: Tool) {
+    if (this.tool !== tool) {
+      this.setTool(tool)
+      return
+    }
+    const back = this.swapTool && this.swapTool !== tool ? this.swapTool : 'selection'
+    this.setTool(back)
+  }
+
+  /* ------------------------------- 主题与偏好 ------------------------------ */
+
+  /** 直接设置解析后的主题（不写偏好，自动化/分享场景用） */
   setTheme(theme: Theme) {
     this.theme = theme
     this.renderer.clearCache()
@@ -532,20 +659,118 @@ export class Board {
     this.notify()
   }
 
-  setGridMode(mode: number) {
-    this.gridMode = clamp(mode, 0, 2)
-    this.requestStaticRender()
+  /** 设置主题偏好：浅 / 深 / 跟随系统 */
+  setThemePreference(pref: ThemePref) {
+    this.prefs = normalizePreferences({ ...this.prefs, theme: pref })
+    savePreferences(this.prefs)
+    this.resolveTheme()
     this.notify()
   }
 
-  cycleGridMode() {
-    const idx = GRID_MODES.indexOf(this.gridMode)
-    this.setGridMode(GRID_MODES[(idx + 1) % GRID_MODES.length])
+  /** 在浅/深之间切换（跟随系统时以当前解析结果为基准） */
+  toggleThemePreference() {
+    this.setThemePreference(this.theme === 'dark' ? 'light' : 'dark')
+  }
+
+  private resolveTheme() {
+    const pref = this.prefs.theme
+    const resolved: Theme = pref === 'system' ? (systemPrefersDark() ? 'dark' : 'light') : pref
+    if (resolved !== this.theme) this.setTheme(resolved)
+    else this.notify()
+  }
+
+  setPattern(pattern: BackgroundPattern) {
+    this.setPrefs({ pattern })
+  }
+
+  setGridDensity(density: number) {
+    this.setPrefs({ gridDensity: Math.round(clamp(density, 4, 200)) })
+  }
+
+  cyclePattern() {
+    const order: BackgroundPattern[] = ['none', 'dots', 'grid-fine', 'grid-bold', 'isometric', 'ruled']
+    const idx = order.indexOf(this.prefs.pattern)
+    this.setPattern(order[(idx + 1) % order.length])
   }
 
   setSnapEnabled(v: boolean) {
-    this.snapEnabled = v
+    this.setPrefs({ snap: { ...this.prefs.snap, enabled: v } })
+  }
+
+  setPenStrength(v: number) {
+    this.setPrefs({ penStrength: Math.round(clamp(v, 0, 100)) })
+  }
+
+  setStickyTool(v: boolean) {
+    this.setPrefs({ stickyTool: v })
+  }
+
+  get snapEnabled() {
+    return this.prefs.snap.enabled
+  }
+
+  get stickyTool() {
+    return this.prefs.stickyTool
+  }
+
+  get penStrength() {
+    return this.prefs.penStrength
+  }
+
+  /** 合并偏好：立即生效 + 持久化 */
+  setPrefs(patch: DeepPartial<Preferences>) {
+    const merged = normalizePreferences({
+      ...this.prefs,
+      ...patch,
+      snap: { ...this.prefs.snap, ...(patch.snap ?? {}) },
+      defaultStyle: { ...this.prefs.defaultStyle, ...(patch.defaultStyle ?? {}) },
+    })
+    this.prefs = merged
+    savePreferences(merged)
+    this.applyPreferences()
     this.notify()
+  }
+
+  private applyPreferences() {
+    this.resolveTheme()
+    this.history.limit = Math.max(10, this.prefs.undoLimit)
+    this.history.trim()
+    // 默认样式即时生效（只影响新建元素）
+    const ds = this.prefs.defaultStyle
+    this.style = {
+      ...this.style,
+      strokeColor: ds.strokeColor,
+      backgroundColor: ds.backgroundColor,
+      fillStyle: ds.fillStyle,
+      strokeWidth: ds.strokeWidth,
+      strokeStyle: ds.strokeStyle,
+      roughness: ds.roughness,
+      fontSize: ds.fontSize,
+      fontFamily: ds.fontFamily,
+      startArrowhead: ds.startArrowhead,
+      endArrowhead: ds.endArrowhead,
+    }
+    this.renderer.clearCache()
+    this.requestStaticRender()
+    this.syncTextEditor()
+  }
+
+  /** 恢复出厂偏好 */
+  resetPreferences() {
+    this.prefs = normalizePreferences(DEFAULT_PREFS)
+    savePreferences(this.prefs)
+    this.applyPreferences()
+    this.notify()
+  }
+
+  private attachSystemThemeListener() {    try {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)')
+      mq.addEventListener('change', () => {
+        if (this.prefs.theme === 'system') this.resolveTheme()
+      })
+    } catch {
+      /* 不支持 matchMedia 时忽略 */
+    }
   }
 
   setEraserMode(mode: EraserMode) {
@@ -950,6 +1175,12 @@ export class Board {
           if (patch.fontSize !== undefined) el.fontSize = patch.fontSize
           if (patch.fontFamily !== undefined) el.fontFamily = patch.fontFamily
           if (patch.textAlign !== undefined) el.textAlign = patch.textAlign
+          if (patch.startArrowhead !== undefined && (el.type === 'arrow' || el.type === 'line')) {
+            el.startArrowhead = patch.startArrowhead
+          }
+          if (patch.endArrowhead !== undefined && (el.type === 'arrow' || el.type === 'line')) {
+            el.endArrowhead = patch.endArrowhead
+          }
           if (el.type === 'text') applyTextLayout(el, el.width)
           el.versionNonce = newVersionNonce()
         }
@@ -1256,7 +1487,7 @@ export class Board {
         this.startLinearCreation(sceneX, sceneY)
         break
       case 'freedraw':
-        this.startFreedraw(sceneX, sceneY)
+        this.startFreedraw(sceneX, sceneY, e)
         break
       case 'text':
         this.startTextCreation(sceneX, sceneY)
@@ -1276,7 +1507,7 @@ export class Board {
 
   private handleSelectPointerDown(e: PointerEvent, sceneX: number, sceneY: number, sx: number, sy: number) {
     const selected = this.getSelected()
-    const threshold = 10 / this.viewport.zoom
+    const threshold = HIT_TOLERANCE_PX / this.viewport.zoom
 
     if (selected.length && !this.readOnly) {
       const frame = getSelectionFrame(selected)
@@ -1414,8 +1645,13 @@ export class Board {
     this.requestStaticRender()
   }
 
-  private startFreedraw(sceneX: number, sceneY: number) {
+  private startFreedraw(sceneX: number, sceneY: number, e: PointerEvent) {
     const el = newFreedrawElement({ ...this.style }, [sceneX, sceneY])
+    const real = this.realPressure(e)
+    const startP = real ?? 0.7
+    el.pressures = [1]
+    el.simulatePressure = real == null
+    this.penState = { lastT: performance.now(), lastSpeed: 0, lastP: startP, lastAngle: NaN }
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style: { ...this.style } }
     this.animatedIds = new Set([el.id])
     this.beginIx('自由绘制', [el.id])
@@ -1464,7 +1700,7 @@ export class Board {
       // 悬停高亮
       if (this.tool === 'selection' && !this.readOnly && !this.editingTextId) {
         const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
-          threshold: 10 / this.viewport.zoom,
+          threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
         })
         const id = hit?.id ?? null
         if (id !== this.hoverId) {
@@ -1513,7 +1749,7 @@ export class Board {
         break
       }
       case 'create': {
-        this.updateCreate(ix, sceneX, sceneY, e.shiftKey, e.altKey)
+        this.updateCreate(ix, sceneX, sceneY, e.shiftKey, e.altKey, e)
         break
       }
       case 'marquee': {
@@ -1524,7 +1760,8 @@ export class Board {
           maxX: Math.max(ix.start[0], sceneX),
           maxY: Math.max(ix.start[1], sceneY),
         }
-        const hits = this.scene.getElementsInRect(rect, false)
+        // 框选：只有完全包住元素才选中（相交不算）
+        const hits = this.scene.getElementsInRect(rect, true)
         const ids = new Set(ix.base)
         for (const el of hits) {
           for (const id of this.expandGroupIds(el.id)) ids.add(id)
@@ -1565,7 +1802,9 @@ export class Board {
     }
 
     let snapLines: SnapLine[] = []
-    if (this.snapEnabled && !e.ctrlKey && !e.metaKey) {
+    this.rawSnapLines = []
+    // 拖拽时按住 Alt 临时关闭吸附（不必进设置）
+    if (this.prefs.snap.enabled && !e.altKey) {
       const moving: Bounds = {
         minX: ix.startBounds.minX + dx,
         minY: ix.startBounds.minY + dy,
@@ -1582,11 +1821,22 @@ export class Board {
       const others = this.scene
         .getElementsInBounds(viewBounds)
         .filter((el) => !movingIds.has(el.id))
-        .map((el) => getElementBounds(el))
-      const snap = computeSnapping(moving, others, this.viewport.zoom)
+        .map((el) => ({ id: el.id, bounds: getElementBounds(el) }))
+      const snap = computeSnapping(moving, others, this.viewport.zoom, {
+        threshold: this.prefs.snap.threshold,
+        objectSnap: this.prefs.snap.objectSnap,
+        gridSnap: this.prefs.snap.gridSnap,
+        equalSpacing: this.prefs.snap.equalSpacing,
+        gridSize: this.prefs.gridDensity,
+      })
       dx += snap.dx
       dy += snap.dy
       snapLines = snap.lines
+      this.rawSnapLines = snap.lines
+      // 不画线也要有反馈：被对齐的元素浅色高亮一下
+      this.snapFlash = snap.hitIds.length ? { ids: snap.hitIds, at: performance.now() } : null
+    } else {
+      this.snapFlash = null
     }
     this.overlay.snapLines = snapLines
 
@@ -1723,12 +1973,58 @@ export class Board {
     this.requestRender()
   }
 
+  /** 真实压感（数位板 / 触屏笔）；鼠标返回 null，改用速度模拟 */
+  private realPressure(e: PointerEvent): number | null {
+    if (e.pointerType === 'mouse') return null
+    if (e.pressure > 0 && Math.abs(e.pressure - 0.5) > 1e-6) return e.pressure
+    return null
+  }
+
+  /**
+   * 单点笔宽系数：慢则粗、快则细，方向突变处收细（像抬笔）；
+   * 有真实压感时优先用真实 pressure。0 强度时恒为 1（等宽）。
+   */
+  private penFactor(dist: number, dt: number, realP: number | null, prevP: number, angle: number) {
+    const strength = clamp(this.prefs.penStrength, 0, 100) / 100
+    if (strength <= 0) return { factor: 1, p: 0.7, angle }
+    let p: number
+    if (realP != null) {
+      p = clamp(realP, 0.05, 1)
+    } else {
+      const speed = dist / Math.max(dt, 1) // 场景单位 / 毫秒
+      // 5 px/ms 以上算「快」（约 5000px/s），避免正常手速直接压到最细
+      const target = clamp(1 - speed / 5, 0.05, 1)
+      p = prevP * 0.3 + target * 0.7
+      const prevAngle = this.penState?.lastAngle ?? Number.NaN
+      if (Number.isFinite(prevAngle)) {
+        const diff = Math.abs(angle - prevAngle) % (Math.PI * 2)
+        const turn = diff > Math.PI ? Math.PI * 2 - diff : diff
+        p *= 1 - 0.3 * clamp(turn / Math.PI, 0, 1)
+      }
+    }
+    const base = 0.35 + 1.15 * p // 0.35（最快）..1.5（最慢）
+    return { factor: 1 + (base - 1) * strength, p, angle }
+  }
+
+  /** 起笔 / 收笔渐细（笔锋强度为 0 时保持等宽） */
+  private taperFreedraw(el: PbElement) {
+    if (this.prefs.penStrength <= 0) return
+    const p = el.pressures
+    if (!p || p.length !== el.points.length || p.length < 4) return
+    const taper = [0.45, 0.7, 0.9]
+    for (let i = 0; i < 3; i++) {
+      p[i] *= taper[i]
+      p[p.length - 1 - i] *= taper[i]
+    }
+  }
+
   private updateCreate(
     ix: Extract<Interaction, { kind: 'create' }>,
     sceneX: number,
     sceneY: number,
     keepRatio: boolean,
     fromCenter: boolean,
+    e: PointerEvent,
   ) {
     const el = ix.element
     const type = el.type
@@ -1737,7 +2033,22 @@ export class Board {
       const lastAbs: Point = [el.x + last[0], el.y + last[1]]
       const dist = Math.hypot(sceneX - lastAbs[0], sceneY - lastAbs[1]) * this.viewport.zoom
       if (dist < 2) return
+      const now = performance.now()
+      const state = this.penState ?? { lastT: now - 16, lastSpeed: 0, lastP: 0.7, lastAngle: Number.NaN }
+      const dt = Math.max(1, now - state.lastT)
+      const real = this.realPressure(e)
+      const angle = Math.atan2(sceneY - lastAbs[1], sceneX - lastAbs[0])
+      const sceneDist = Math.hypot(sceneX - lastAbs[0], sceneY - lastAbs[1])
+      const { factor, p } = this.penFactor(sceneDist, dt, real, state.lastP, angle)
+      const beforeCount = el.points.length
       appendLinearPoint(el, [sceneX, sceneY])
+      if (el.points.length > beforeCount) {
+        if (!el.pressures || el.pressures.length !== beforeCount) {
+          el.pressures = new Array(beforeCount).fill(1)
+        }
+        el.pressures.push(factor)
+      }
+      this.penState = { lastT: now, lastSpeed: sceneDist / dt, lastP: p, lastAngle: angle }
       el.versionNonce = newVersionNonce()
       this.scene.touch()
       this.requestRender()
@@ -1811,7 +2122,7 @@ export class Board {
     }
     const ix = this.interaction
     this.interaction = null
-    this.overlay.snapLines = []
+    this.overlay.snapLines = []; this.rawSnapLines = []
     this.container.style.cursor = this.readOnly
       ? 'grab'
       : this.spaceDown || this.tool === 'hand'
@@ -1901,7 +2212,7 @@ export class Board {
       this.animatedIds.delete(el.id)
       this.ix = null
       this.afterChange()
-      this.setTool('selection')
+      this.afterCreateToolReset()
       return
     }
 
@@ -1919,9 +2230,19 @@ export class Board {
       this.bindArrowEnds(el)
     }
 
+    if (el.type === 'freedraw') this.taperFreedraw(el)
     this.commitIx()
     this.animatedIds.clear()
     this.requestStaticRender()
+    this.afterCreateToolReset()
+  }
+
+  /** 画完一个图形后的工具归属：粘滞工具开启则保持当前工具，可连续画同类图形 */
+  private afterCreateToolReset() {
+    if (this.prefs.stickyTool) {
+      this.notify()
+      return
+    }
     this.setTool('selection')
   }
 
@@ -2060,7 +2381,7 @@ export class Board {
       if (this.tool === 'text') return
     }
     const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
-      threshold: 10 / this.viewport.zoom,
+      threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
     })
     if (hit) {
       if (hit.type === 'text') {
@@ -2211,6 +2532,10 @@ export class Board {
           e.preventDefault()
           this.onRequestUI?.({ type: 'commandPalette' })
           return
+        case ',':
+          e.preventDefault()
+          this.onRequestUI?.({ type: 'prefs' })
+          return
         case '0':
           e.preventDefault()
           this.resetZoom()
@@ -2226,7 +2551,7 @@ export class Board {
           return
         case "'":
           e.preventDefault()
-          this.cycleGridMode()
+          this.cyclePattern()
           return
         case '[':
           e.preventDefault()
@@ -2254,40 +2579,40 @@ export class Board {
 
     switch (lower) {
       case 'v':
-        this.setTool('selection')
+        this.activateTool('selection')
         return
       case 'h':
-        this.setTool('hand')
+        this.activateTool('hand')
         return
       case 'r':
-        this.setTool('rectangle')
+        this.activateTool('rectangle')
         return
       case 'o':
-        this.setTool('ellipse')
+        this.activateTool('ellipse')
         return
       case 'd':
-        this.setTool('diamond')
+        this.activateTool('diamond')
         return
       case 'a':
-        this.setTool('arrow')
+        this.activateTool('arrow')
         return
       case 'l':
-        this.setTool('line')
+        this.activateTool('line')
         return
       case 'p':
-        this.setTool('freedraw')
+        this.activateTool('freedraw')
         return
       case 't':
-        this.setTool('text')
+        this.activateTool('text')
         return
       case 'e':
-        this.setTool('eraser')
+        this.activateTool('eraser')
         return
       case 'f':
-        this.setTool('frame')
+        this.activateTool('frame')
         return
       case 'k':
-        this.setTool('laser')
+        this.activateTool('laser')
         return
       case 'i':
         void this.pickAndInsertImage()
@@ -2374,6 +2699,8 @@ export class Board {
       zoom: this.viewport.zoom,
       selectedIds: [...this.selection],
       theme: this.theme,
+      gridPattern: this.prefs.pattern,
+      gridDensity: this.prefs.gridDensity,
     }
   }
 
@@ -2409,6 +2736,11 @@ export class Board {
       this.zoomToFit()
     }
     if (app.theme === 'dark' || app.theme === 'light') this.theme = app.theme
+    if (app.gridPattern) this.prefs = normalizePreferences({ ...this.prefs, pattern: app.gridPattern })
+    if (typeof app.gridDensity === 'number') {
+      this.prefs = normalizePreferences({ ...this.prefs, gridDensity: app.gridDensity })
+    }
+    savePreferences(this.prefs)
     this.afterChange()
   }
 
@@ -2426,6 +2758,7 @@ export class Board {
   private scheduleAutosave() {
     if (this.readOnly) return
     if (this.autosaveTimer) window.clearTimeout(this.autosaveTimer)
+    // 当前文档：停手 700ms 写回；历史快照按偏好里的「自动保存间隔」节流
     this.autosaveTimer = window.setTimeout(() => {
       this.autosaveTimer = null
       void this.flushAutosave()
@@ -2437,7 +2770,7 @@ export class Board {
     try {
       const doc = this.document()
       await saveCurrent(doc)
-      await maybeSaveSnapshot(doc)
+      await maybeSaveSnapshot(doc, false, this.prefs.autosaveInterval * 1000)
       this.lastSavedAt = Date.now()
       this.notify()
     } catch {
@@ -2630,7 +2963,7 @@ export class Board {
 
   /** 与 Excalidraw 互操作时的命中检查（调试用） */
   hitTestAt(sceneX: number, sceneY: number) {
-    return this.scene.elements.filter((el) => hitTestElement(el, sceneX, sceneY, 10 / this.viewport.zoom))
+    return this.scene.elements.filter((el) => hitTestElement(el, sceneX, sceneY, HIT_TOLERANCE_PX / this.viewport.zoom))
   }
 }
 

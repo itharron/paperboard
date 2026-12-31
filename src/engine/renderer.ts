@@ -1,8 +1,8 @@
-import { elementCenter, sceneToScreen, themeColor, clamp } from './math'
+﻿import { elementCenter, sceneToScreen, themeColor, clamp } from './math'
 import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
 import type { SelectionFrame } from './handles'
 import { drawElementShape } from './shape'
-import type { BinaryFileData, Bounds, PbElement, Point, Theme, Viewport } from './types'
+import type { BackgroundPattern, BinaryFileData, Bounds, PbElement, Point, Theme, Viewport } from './types'
 import type { Scene } from './scene'
 
 const PAD = 12
@@ -12,9 +12,13 @@ const MAX_CANVAS_DIM = 4096
 
 export interface RenderConfig {
   theme: Theme
-  /** 0 关闭 / 1 细点阵 / 2 大网格线 */
-  gridMode: number
+  /** 背景图案 */
+  pattern: BackgroundPattern
+  /** 背景图案密度（场景单位） */
+  density: number
   background: string
+  /** 减少动效：吸附高亮不闪、激光不淡出 */
+  reduceMotion?: boolean
 }
 
 export interface SnapLine {
@@ -35,6 +39,8 @@ export interface Overlay {
   showHandles: boolean
   marquee: Bounds | null
   snapLines: SnapLine[]
+  /** 吸附命中时被对齐元素的浅色高亮（约 120ms 淡出） */
+  snapHighlight: { rects: Bounds[]; alpha: number } | null
   laser: LaserTrail[]
   eraserPoint: { x: number; y: number; radius: number } | null
   editingTextId: string | null
@@ -47,6 +53,7 @@ export function emptyOverlay(): Overlay {
     showHandles: false,
     marquee: null,
     snapLines: [],
+    snapHighlight: null,
     laser: [],
     eraserPoint: null,
     editingTextId: null,
@@ -168,9 +175,10 @@ export class Renderer {
 
   /* ------------------------------- 元素离屏缓存 ------------------------------ */
 
-  private getCacheEntry(el: PbElement, zoom: number, theme: Theme): HTMLCanvasElement | null {
+  private getCacheEntry(el: PbElement, zoom: number, theme: Theme, bgKey: string): HTMLCanvasElement | null {
     const scale = this.effectiveScale(el, zoom * this.dpr)
-    const key = `${el.versionNonce}|${el.seed}|${scale.toFixed(3)}|${theme}|${el.type}`
+    // 图案与密度也进 key：换背景图案时元素位图与静止层一起重建，避免残留旧网格
+    const key = `${el.versionNonce}|${el.seed}|${scale.toFixed(3)}|${theme}|${el.type}|${bgKey}`
     const cached = this.cache.get(el.id)
     if (cached && cached.key === key) return cached.canvas
 
@@ -204,11 +212,12 @@ export class Renderer {
     return Math.max(scale, 0.05)
   }
 
-  private drawElementCached(ctx: CanvasRenderingContext2D, el: PbElement, viewport: Viewport, theme: Theme) {
+  private drawElementCached(ctx: CanvasRenderingContext2D, el: PbElement, viewport: Viewport, config: RenderConfig) {
     const [cx, cy] = elementCenter(el)
     const halfW = el.width / 2 + PAD
     const halfH = el.height / 2 + PAD
-    const cached = this.getCacheEntry(el, viewport.zoom, theme)
+    const bgKey = `${config.pattern}:${config.density}`
+    const cached = this.getCacheEntry(el, viewport.zoom, config.theme, bgKey)
     ctx.save()
     ctx.translate(cx, cy)
     if (el.angle) ctx.rotate(el.angle)
@@ -217,34 +226,36 @@ export class Renderer {
     } else {
       ctx.translate(-el.width / 2, -el.height / 2)
       drawElementShape(
-        { canvas: ctx.canvas, ctx, theme, scale: viewport.zoom * this.dpr, getImage: this.getImage },
+        { canvas: ctx.canvas, ctx, theme: config.theme, scale: viewport.zoom * this.dpr, getImage: this.getImage },
         el,
       )
     }
     ctx.restore()
   }
 
-  /* --------------------------------- 网格 --------------------------------- */
+  /* -------------------------------- 背景图案 -------------------------------- */
 
-  private gridSpacing(gridMode: number) {
-    return gridMode === 1 ? 20 : 100
-  }
-
-  private drawGrid(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig) {
-    if (!config.gridMode) return
-    const spacing = this.gridSpacing(config.gridMode)
-    const step = spacing * viewport.zoom
-    if (step < 6) return
+  /**
+   * 六种背景图案。密度 = 格线间距（场景单位），随缩放变化。
+   * 图案与密度会进入元素缓存的 key，切换图案必定重绘静止层。
+   */
+  private drawPattern(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig) {
+    const pattern = config.pattern
+    if (!pattern || pattern === 'none') return
+    const density = clamp(config.density || 20, 4, 200)
+    const step = density * viewport.zoom
+    if (step < 3) return
     const color = themeColor('#ced4da', config.theme)
+    const strong = themeColor('#adb5bd', config.theme)
     const originX = viewport.scrollX * viewport.zoom
     const originY = viewport.scrollY * viewport.zoom
-    const firstX = originX % step
-    const firstY = originY % step
+    const firstX = ((originX % step) + step) % step
+    const firstY = ((originY % step) + step) % step
+    const cols = Math.ceil(this.width / step) + 1
+    const rows = Math.ceil(this.height / step) + 1
+
     ctx.save()
-    if (config.gridMode === 1) {
-      // 细点阵
-      const cols = Math.ceil(this.width / step) + 1
-      const rows = Math.ceil(this.height / step) + 1
+    if (pattern === 'dots') {
       if (cols * rows > 60000) {
         ctx.restore()
         return
@@ -254,31 +265,109 @@ export class Renderer {
       for (let i = 0; i < cols; i++) {
         const x = firstX + i * step
         for (let j = 0; j < rows; j++) {
-          const y = firstY + j * step
-          ctx.fillRect(x, y, size, size)
+          ctx.fillRect(x, firstY + j * step, size, size)
         }
       }
-    } else {
-      // 大网格线
-      const ctx2 = ctx
-      ctx2.strokeStyle = color
-      ctx2.globalAlpha = 0.55
-      ctx2.lineWidth = 1
-      ctx2.beginPath()
-      const cols = Math.ceil(this.width / step) + 1
+      ctx.restore()
+      return
+    }
+
+    if (pattern === 'grid-fine' || pattern === 'grid-bold') {
+      const thinAlpha = pattern === 'grid-fine' ? 0.5 : 0.32
+      const boldEvery = pattern === 'grid-bold' ? 5 : 0
+      const startIndexX = Math.round(-originX / step)
+      const startIndexY = Math.round(-originY / step)
+      ctx.lineWidth = 1
+      // 普通线
+      ctx.globalAlpha = thinAlpha
+      ctx.strokeStyle = color
+      ctx.beginPath()
       for (let i = 0; i < cols; i++) {
         const x = Math.round(firstX + i * step) + 0.5
-        ctx2.moveTo(x, 0)
-        ctx2.lineTo(x, this.height)
+        ctx.moveTo(x, 0)
+        ctx.lineTo(x, this.height)
       }
-      const rows = Math.ceil(this.height / step) + 1
       for (let j = 0; j < rows; j++) {
         const y = Math.round(firstY + j * step) + 0.5
-        ctx2.moveTo(0, y)
-        ctx2.lineTo(this.width, y)
+        ctx.moveTo(0, y)
+        ctx.lineTo(this.width, y)
       }
-      ctx2.stroke()
+      ctx.stroke()
+      // 每 5 格加粗
+      if (boldEvery) {
+        ctx.globalAlpha = 0.62
+        ctx.strokeStyle = strong
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        for (let i = 0; i < cols; i++) {
+          if ((startIndexX + i) % boldEvery !== 0) continue
+          const x = Math.round(firstX + i * step) + 0.5
+          ctx.moveTo(x, 0)
+          ctx.lineTo(x, this.height)
+        }
+        for (let j = 0; j < rows; j++) {
+          if ((startIndexY + j) % boldEvery !== 0) continue
+          const y = Math.round(firstY + j * step) + 0.5
+          ctx.moveTo(0, y)
+          ctx.lineTo(this.width, y)
+        }
+        ctx.stroke()
+      }
+      ctx.restore()
+      return
     }
+
+    if (pattern === 'ruled') {
+      ctx.lineWidth = 1
+      ctx.strokeStyle = color
+      const startIndexY = Math.round(-originY / step)
+      ctx.beginPath()
+      for (let j = 0; j < rows; j++) {
+        const y = Math.round(firstY + j * step) + 0.5
+        ctx.moveTo(0, y)
+        ctx.lineTo(this.width, y)
+      }
+      ctx.globalAlpha = 0.5
+      ctx.stroke()
+      // 每 5 行略重，像笔记本分组线
+      ctx.globalAlpha = 0.7
+      ctx.strokeStyle = strong
+      ctx.lineWidth = 1.4
+      ctx.beginPath()
+      for (let j = 0; j < rows; j++) {
+        if ((startIndexY + j) % 5 !== 0) continue
+        const y = Math.round(firstY + j * step) + 0.5
+        ctx.moveTo(0, y)
+        ctx.lineTo(this.width, y)
+      }
+      ctx.stroke()
+      ctx.restore()
+      return
+    }
+
+    // 等距网格：竖线 + 两条 ±30° 斜线
+    const sqrt3 = Math.sqrt(3)
+    const diagSpan = this.width / sqrt3
+    ctx.strokeStyle = color
+    ctx.lineWidth = 1
+    ctx.globalAlpha = 0.42
+    ctx.beginPath()
+    for (let i = 0; i < cols; i++) {
+      const x = Math.round(firstX + i * step) + 0.5
+      ctx.moveTo(x, 0)
+      ctx.lineTo(x, this.height)
+    }
+    const offY1 = ((originY - originX / sqrt3) % step + step) % step
+    for (let b = offY1 - diagSpan - step; b < this.height + step; b += step) {
+      ctx.moveTo(0, b)
+      ctx.lineTo(this.width, b + diagSpan)
+    }
+    const offY2 = ((originY + originX / sqrt3) % step + step) % step
+    for (let b = offY2 - step; b < this.height + diagSpan + step; b += step) {
+      ctx.moveTo(0, b)
+      ctx.lineTo(this.width, b - diagSpan)
+    }
+    ctx.stroke()
     ctx.restore()
   }
 
@@ -301,7 +390,7 @@ export class Renderer {
     ctx.fillRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
 
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
-    this.drawGrid(ctx, viewport, config)
+    this.drawPattern(ctx, viewport, config)
 
     this.applySceneTransform(ctx, viewport)
     const viewBounds = this.viewSceneBounds(viewport)
@@ -316,7 +405,7 @@ export class Renderer {
     for (const el of visible) {
       if (el.type !== 'frame') continue
       if (animatedIds.has(el.id) || el.id === hiddenId) continue
-      this.drawElementCached(ctx, el, viewport, config.theme)
+      this.drawElementCached(ctx, el, viewport, config)
       drawn++
     }
     for (const el of visible) {
@@ -328,10 +417,10 @@ export class Renderer {
         ctx.beginPath()
         ctx.rect(frame.x, frame.y, frame.width, frame.height)
         ctx.clip()
-        this.drawElementCached(ctx, el, viewport, config.theme)
+        this.drawElementCached(ctx, el, viewport, config)
         ctx.restore()
       } else {
-        this.drawElementCached(ctx, el, viewport, config.theme)
+        this.drawElementCached(ctx, el, viewport, config)
       }
       drawn++
     }
@@ -368,10 +457,10 @@ export class Renderer {
           ctx.beginPath()
           ctx.rect(frame.x, frame.y, frame.width, frame.height)
           ctx.clip()
-          this.drawElementCached(ctx, el, viewport, config.theme)
+          this.drawElementCached(ctx, el, viewport, config)
           ctx.restore()
         } else {
-          this.drawElementCached(ctx, el, viewport, config.theme)
+          this.drawElementCached(ctx, el, viewport, config)
         }
       }
     }
@@ -425,6 +514,20 @@ export class Renderer {
       ctx.globalAlpha = 0.4
       ctx.lineWidth = 1
       ctx.strokeRect(p1.x, p1.y, p2.x - p1.x, p2.y - p1.y)
+      ctx.restore()
+    }
+
+    // 吸附命中：被对齐元素加一层极浅高亮（无参考线时的视觉反馈）
+    if (overlay.snapHighlight && overlay.snapHighlight.alpha > 0) {
+      ctx.save()
+      ctx.globalAlpha = clamp(overlay.snapHighlight.alpha, 0, 1) * 0.55
+      ctx.strokeStyle = accent
+      ctx.lineWidth = 2
+      for (const b of overlay.snapHighlight.rects) {
+        const p1 = this.toScreen({ x: b.minX, y: b.minY }, viewport)
+        const p2 = this.toScreen({ x: b.maxX, y: b.maxY }, viewport)
+        ctx.strokeRect(p1.x - 1.5, p1.y - 1.5, p2.x - p1.x + 3, p2.y - p1.y + 3)
+      }
       ctx.restore()
     }
 

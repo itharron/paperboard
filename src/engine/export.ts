@@ -1,7 +1,7 @@
 import rough from 'roughjs'
 import type { Options } from 'roughjs/bin/core'
 import { elementCenter, getElementBounds, mergeBounds, themeColor, isTransparent, clamp } from './math'
-import { drawElementShape } from './shape'
+import { arrowheadGeometry, drawElementShape, freedrawOutline, freedrawWidths } from './shape'
 import { getFontDesc, layoutText } from './text'
 import type { BinaryFileData, PbElement, Theme } from './types'
 
@@ -265,29 +265,63 @@ export function buildSVG(input: ExportInput): string {
       case 'arrow': {
         const pts = el.points.length >= 2 ? el.points : ([[0, 0], [w, h]] as [number, number][])
         g.appendChild(rc.linearPath(pts as [number, number][], svgOptions(el, input.theme, scale)))
-        if (el.type === 'arrow' && pts.length >= 2) {
-          const tip = pts[pts.length - 1]
-          const prev = pts[pts.length - 2]
-          const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0])
-          const lineLen = Math.hypot(tip[0] - prev[0], tip[1] - prev[1])
-          const size = clamp(10 + el.strokeWidth * 3, 10, Math.max(10, Math.min(34, lineLen * 0.6)))
-          const spread = Math.PI / 7
-          const a: [number, number] = [
-            tip[0] - size * Math.cos(angle - spread),
-            tip[1] - size * Math.sin(angle - spread),
-          ]
-          const b: [number, number] = [
-            tip[0] - size * Math.cos(angle + spread),
-            tip[1] - size * Math.sin(angle + spread),
-          ]
-          const opts = { ...svgOptions(el, input.theme, scale), fill: undefined }
-          g.appendChild(rc.linearPath([a, tip], opts))
-          g.appendChild(rc.linearPath([b, tip], opts))
+        for (const which of ['start', 'end'] as const) {
+          const geo = arrowheadGeometry(pts as [number, number][], el, which)
+          if (!geo) continue
+          const color = themeColor(el.strokeColor, input.theme)
+          if (geo.style === 'arrow') {
+            const opts = { ...svgOptions(el, input.theme, scale), fill: undefined }
+            g.appendChild(rc.linearPath([geo.a, geo.tip], opts))
+            g.appendChild(rc.linearPath([geo.b, geo.tip], opts))
+          } else if (geo.style === 'triangle') {
+            const path = svgElement('path')
+            path.setAttribute(
+              'd',
+              `M${geo.tip[0]},${geo.tip[1]} L${geo.a[0]},${geo.a[1]} L${geo.b[0]},${geo.b[1]} Z`,
+            )
+            path.setAttribute('fill', color)
+            path.setAttribute('stroke', 'none')
+            g.appendChild(path)
+          } else if (geo.style === 'bar') {
+            const line = svgElement('line')
+            line.setAttribute('x1', String(geo.a[0]))
+            line.setAttribute('y1', String(geo.a[1]))
+            line.setAttribute('x2', String(geo.b[0]))
+            line.setAttribute('y2', String(geo.b[1]))
+            line.setAttribute('stroke', color)
+            line.setAttribute('stroke-width', String(Math.max(el.strokeWidth, 1)))
+            line.setAttribute('stroke-linecap', 'round')
+            g.appendChild(line)
+          } else if (geo.style === 'dot') {
+            const circle = svgElement('circle')
+            circle.setAttribute('cx', String(geo.tip[0]))
+            circle.setAttribute('cy', String(geo.tip[1]))
+            circle.setAttribute('r', String(geo.size * 0.3))
+            circle.setAttribute('fill', color)
+            g.appendChild(circle)
+          }
         }
         break
       }
       case 'freedraw': {
         if (el.points.length < 2) break
+        const widths = freedrawWidths(el)
+        if (widths) {
+          // 笔锋：每点宽度不同的闭合轮廓，与屏幕 / PNG 完全一致
+          const poly = freedrawOutline(
+            el.points as [number, number][],
+            widths.map((p) => p * el.strokeWidth),
+          )
+          const path = svgElement('path')
+          path.setAttribute(
+            'd',
+            `M${poly.map((p) => `${p[0]},${p[1]}`).join(' L')} Z`,
+          )
+          path.setAttribute('fill', themeColor(el.strokeColor, input.theme))
+          path.setAttribute('stroke', 'none')
+          g.appendChild(path)
+          break
+        }
         const path = svgElement('path')
         let d = `M${el.points[0][0]},${el.points[0][1]}`
         for (let i = 1; i < el.points.length; i++) {

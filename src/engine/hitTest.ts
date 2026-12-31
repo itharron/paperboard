@@ -1,16 +1,11 @@
-import {
-  distanceToSegment,
-  elementCenter,
-  pointInPolygon,
-  rotatePoint,
-} from './math'
+import { distanceToSegment, elementCenter, isTransparent, pointInPolygon, rotatePoint } from './math'
 import type { PbElement, Point } from './types'
 
 const FRAME_TITLE_HEIGHT = 28
 
+/** 指针 → 元素局部坐标（先绕中心逆旋转，再平移到左上角原点） */
 function pointInRotated(el: PbElement, x: number, y: number): Point {
   const [cx, cy] = elementCenter(el)
-  // 先绕中心反向旋转，再平移到元素局部坐标（相对左上角）
   const [rx, ry] = rotatePoint(x, y, cx, cy, -el.angle)
   return [rx - el.x, ry - el.y]
 }
@@ -23,24 +18,78 @@ function rectBorderDistance(lx: number, ly: number, w: number, h: number) {
   return Math.hypot(dx, dy)
 }
 
-/** 单元素命中测试（场景坐标） */
+/** Ramer–Douglas–Peucker 抽稀（自由笔点位很密，先抽稀再算距离） */
+export function simplifyPoints(points: Point[], epsilon: number): Point[] {
+  if (points.length <= 2 || epsilon <= 0) return points
+  const keep = new Uint8Array(points.length)
+  keep[0] = 1
+  keep[points.length - 1] = 1
+  const stack: [number, number][] = [[0, points.length - 1]]
+  while (stack.length) {
+    const [first, last] = stack.pop()!
+    let maxDist = -1
+    let index = -1
+    for (let i = first + 1; i < last; i++) {
+      const d = distanceToSegment(
+        points[i][0],
+        points[i][1],
+        points[first][0],
+        points[first][1],
+        points[last][0],
+        points[last][1],
+      )
+      if (d > maxDist) {
+        maxDist = d
+        index = i
+      }
+    }
+    if (maxDist > epsilon && index > 0) {
+      keep[index] = 1
+      stack.push([first, index], [index, last])
+    }
+  }
+  const out: Point[] = []
+  for (let i = 0; i < points.length; i++) if (keep[i]) out.push(points[i])
+  return out
+}
+
+function polylineDistance(pts: Point[], lx: number, ly: number): number {
+  if (pts.length === 1) return Math.hypot(lx - pts[0][0], ly - pts[0][1])
+  let min = Infinity
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = distanceToSegment(lx, ly, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+    if (d < min) min = d
+  }
+  return min
+}
+
+/**
+ * 单元素命中测试（场景坐标）。
+ *
+ * 规则（按用户要求的「像素级」精度）：
+ * - 旋转元素：先把指针逆变换回元素局部坐标再判定
+ * - 有填充色（含斜线/交叉线）：命中填充区域
+ * - 无填充：只命中描边附近，容差 = 命中阈值 + 线宽/2
+ * - 线 / 箭头 / 自由笔：算点到折线的真实距离
+ * - 文本 / 图片：命中包围盒
+ * - frame：只有边框与标题可命中，内部穿透
+ */
 export function hitTestElement(el: PbElement, x: number, y: number, threshold: number): boolean {
   if (el.isDeleted) return false
   const [lx, ly] = pointInRotated(el, x, y)
   const w = el.width
   const h = el.height
-  const strokePad = el.strokeWidth / 2
-  const t = threshold + strokePad
+  const t = threshold + el.strokeWidth / 2
+  const filled = !isTransparent(el.backgroundColor)
 
   switch (el.type) {
-    case 'rectangle':
-    case 'image': {
-      if (el.type === 'image') {
-        return lx >= -t && lx <= w + t && ly >= -t && ly <= h + t
-      }
-      // 未填充的矩形也允许点内部选中（和 Excalidraw 一致，否则必须精准点到描边上）
-      if (lx >= 0 && ly >= 0 && lx <= w && ly <= h) return true
+    case 'rectangle': {
+      if (filled) return lx >= 0 && ly >= 0 && lx <= w && ly <= h
+      if (w <= 0 && h <= 0) return Math.hypot(lx, ly) <= t
       return rectBorderDistance(lx, ly, w, h) <= t
+    }
+    case 'image': {
+      return lx >= -t && lx <= w + t && ly >= -t && ly <= h + t
     }
     case 'ellipse': {
       const rx = w / 2
@@ -49,8 +98,11 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
       const nx = (lx - rx) / rx
       const ny = (ly - ry) / ry
       const d = Math.hypot(nx, ny)
-      if (d <= 1) return true
-      return Math.abs(d - 1) * Math.min(rx, ry) <= t
+      if (filled) return d <= 1
+      if (d === 0) return t >= Math.min(rx, ry)
+      // 沿射线方向到椭圆边界的距离
+      const r = Math.hypot(lx - rx, ly - ry)
+      return (r * Math.abs(d - 1)) / d <= t
     }
     case 'diamond': {
       const cx = w / 2
@@ -62,32 +114,30 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
         [cx, h],
         [0, cy],
       ]
-      if (pointInPolygon([lx, ly], poly)) return true
-      let min = Infinity
-      for (let i = 0; i < poly.length; i++) {
-        const a = poly[i]
-        const b = poly[(i + 1) % poly.length]
-        min = Math.min(min, distanceToSegment(lx, ly, a[0], a[1], b[0], b[1]))
-      }
-      return min <= t
+      if (filled) return pointInPolygon([lx, ly], poly)
+      return polylineDistance([...poly, poly[0]], lx, ly) <= t
     }
     case 'line':
-    case 'arrow':
+    case 'arrow': {
+      const pts = el.points
+      if (!pts.length) return false
+      // 箭头端点大同小异，线宽优先，容差里已经把线宽算进去了
+      return polylineDistance(pts, lx, ly) <= t
+    }
     case 'freedraw': {
       const pts = el.points
-      if (pts.length === 0) return false
-      if (pts.length === 1) return Math.hypot(lx - pts[0][0], ly - pts[0][1]) <= t
-      for (let i = 0; i < pts.length - 1; i++) {
-        const d = distanceToSegment(lx, ly, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
-        if (d <= t) return true
-      }
-      return false
+      if (!pts.length) return false
+      const maxWidth = el.pressures?.length
+        ? Math.max(el.strokeWidth, ...el.pressures.map((p) => (Number(p) || 1) * el.strokeWidth))
+        : el.strokeWidth
+      const tol = threshold + maxWidth / 2
+      const simplified = pts.length > 60 ? simplifyPoints(pts, Math.max(0.4, tol * 0.5)) : pts
+      return polylineDistance(simplified, lx, ly) <= tol
     }
     case 'text': {
       return lx >= -t && lx <= w + t && ly >= -t && ly <= h + t
     }
     case 'frame': {
-      // 只有边框和标题可点中，内部点击穿透
       if (ly >= -FRAME_TITLE_HEIGHT && ly < 0 && lx >= 0 && lx <= w) return true
       return rectBorderDistance(lx, ly, w, h) <= Math.max(t, 6)
     }
@@ -97,7 +147,7 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
 }
 
 export interface HitOptions {
-  /** 命中阈值（场景单位），通常传 10 / zoom */
+  /** 命中阈值（场景单位），调用方传 屏幕像素 / zoom */
   threshold?: number
   /** 排除某些元素（比如正在拖拽的元素） */
   excludeIds?: Set<string>
@@ -105,7 +155,7 @@ export interface HitOptions {
   skipFrames?: boolean
 }
 
-/** 从最上层往下找命中的元素 */
+/** 从最上层往下找命中的元素（重叠时返回最上层可命中的那个） */
 export function getElementAtPosition(
   elements: PbElement[],
   x: number,

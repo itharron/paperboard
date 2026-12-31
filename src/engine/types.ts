@@ -18,6 +18,17 @@ export type FillStyle = 'solid' | 'hachure' | 'cross-hatch'
 export type StrokeStyle = 'solid' | 'dashed' | 'dotted'
 export type TextAlign = 'left' | 'center' | 'right'
 export type Theme = 'light' | 'dark'
+/** 主题偏好：跟随系统 */
+export type ThemePref = Theme | 'system'
+
+/** 背景图案 */
+export type BackgroundPattern = 'none' | 'dots' | 'grid-fine' | 'grid-bold' | 'isometric' | 'ruled'
+
+/** 吸附参考线的显示方式 */
+export type GuideMode = 'off' | 'short' | 'full'
+
+/** 箭头端点样式（命名与 Excalidraw 对齐） */
+export type ArrowheadStyle = 'none' | 'arrow' | 'triangle' | 'bar' | 'dot'
 
 /** 元素局部坐标点：[x, y] */
 export type Point = [number, number]
@@ -78,6 +89,13 @@ export interface PbElement {
   /** 线与箭头的局部坐标点（相对元素 x/y） */
   points: Point[]
 
+  /** 自由笔每点的笔宽系数（1 = strokeWidth），与 points 等长；为空时按等宽绘制 */
+  pressures?: number[]
+  /** 笔宽是否由「速度 + 方向」模拟（鼠标等无压感设备） */
+  simulatePressure?: boolean
+  startArrowhead?: ArrowheadStyle | null
+  endArrowhead?: ArrowheadStyle | null
+
   fileId?: string
   frameId?: string | null
   locked?: boolean
@@ -102,6 +120,8 @@ export interface ElementStyle {
   fontFamily: number
   textAlign: TextAlign
   roundness: { type: number } | null
+  startArrowhead: ArrowheadStyle
+  endArrowhead: ArrowheadStyle
 }
 
 export interface Bounds {
@@ -126,6 +146,9 @@ export interface AppStateDoc {
   zoom: number
   selectedIds?: string[]
   theme?: Theme
+  /** 背景图案与密度（便于分享/文件还原外观） */
+  gridPattern?: BackgroundPattern
+  gridDensity?: number
 }
 
 export interface SceneDocument {

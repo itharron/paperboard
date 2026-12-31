@@ -7,8 +7,8 @@ const emit = defineEmits<{ close: [] }>()
 const boardRef = inject(BOARD_KEY)!
 const snap = inject(SNAP_KEY)!
 
-const scale = ref(2)
-const transparent = ref(false)
+const scale = ref(snap.value?.prefs.exportScale ?? 2)
+const transparent = ref(snap.value?.prefs.exportTransparent ?? false)
 const selectionOnly = ref(false)
 const busy = ref(false)
 
@@ -57,7 +57,7 @@ function exportSvg() {
     <div class="field">
       <div class="field-label">PNG 倍率</div>
       <div class="seg">
-        <button v-for="s in [1, 2, 3]" :key="s" :class="{ 'is-active': scale === s }" @click="scale = s">
+        <button v-for="s in [1, 2, 3, 4]" :key="s" :class="{ 'is-active': scale === s }" @click="scale = s">
           {{ s }}x
         </button>
       </div>

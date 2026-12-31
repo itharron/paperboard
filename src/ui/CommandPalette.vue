@@ -6,7 +6,7 @@ import { buildActions, fuzzyScore, type Action } from './actions'
 
 const props = defineProps<{
   open: boolean
-  openDialog: (name: 'export' | 'share' | 'snapshots' | 'help' | 'library') => void
+  openDialog: (name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'prefs') => void
   toggleTheme: () => void
   toast: (message: string) => void
 }>()

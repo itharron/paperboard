@@ -45,13 +45,14 @@ function setTool(tool: Tool) {
     <button
       v-for="item in tools"
       :key="item.tool"
-      class="icon-btn"
+      class="icon-btn tool-btn"
       :class="{ 'is-active': currentTool === item.tool }"
-      :title="`${item.label} — ${item.key}`"
+      :title="`${item.label} — ${item.key}（再按一次切回上一个工具）`"
       :disabled="readOnly"
       @click="setTool(item.tool)"
     >
       <Icon :name="item.icon" :size="19" />
+      <span class="badge">{{ item.key }}</span>
     </button>
     <div class="toolbar-sep"></div>
     <button

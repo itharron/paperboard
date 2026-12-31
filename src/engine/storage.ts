@@ -33,13 +33,13 @@ export async function listSnapshots(): Promise<SnapshotMeta[]> {
 }
 
 /**
- * 自动快照：距离上一个快照超过 90 秒才写入，最多保留 12 个。
+ * 自动快照：距离上一个快照超过 intervalMs（默认 90 秒）才写入，最多保留 12 个。
  */
-export async function maybeSaveSnapshot(doc: SceneDocument, force = false): Promise<boolean> {
+export async function maybeSaveSnapshot(doc: SceneDocument, force = false, intervalMs = SNAPSHOT_INTERVAL): Promise<boolean> {
   const snaps = await listSnapshots()
   const last = snaps[0]
   const now = Date.now()
-  if (!force && last && now - last.ts < SNAPSHOT_INTERVAL) return false
+  if (!force && last && now - last.ts < Math.max(5_000, intervalMs)) return false
   const meta: SnapshotMeta = {
     id: `snap-${now}`,
     ts: now,

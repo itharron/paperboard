@@ -83,25 +83,106 @@ function drawLinear(ctx: CanvasRenderingContext2D, points: Point[]) {
   ctx.lineTo(last[0], last[1])
 }
 
-function drawArrowHead(
-  info: DrawInfo,
-  points: Point[],
-  el: PbElement,
-  opts: Options,
-) {
-  if (points.length < 2) return
-  const tip = points[points.length - 1]
-  const prev = points[points.length - 2]
-  const angle = Math.atan2(tip[1] - prev[1], tip[0] - prev[0])
-  const lineLen = Math.hypot(tip[0] - prev[0], tip[1] - prev[1])
+/** 自由笔每点的笔宽系数（相对 strokeWidth），无数据时返回 null（等宽绘制） */
+export function freedrawWidths(el: PbElement): number[] | null {
+  const p = el.pressures
+  if (!p || p.length !== el.points.length || p.length < 2) return null
+  return p.map((v) => clamp(Number(v) || 1, 0.05, 4))
+}
+
+/** 按每点笔宽生成闭合轮廓多边形（左岸正向 + 右岸反向） */
+export function freedrawOutline(pts: Point[], widths: number[]): Point[] {
+  const n = pts.length
+  const left: Point[] = []
+  const right: Point[] = []
+  for (let i = 0; i < n; i++) {
+    const prev = pts[Math.max(0, i - 1)]
+    const next = pts[Math.min(n - 1, i + 1)]
+    let dx = next[0] - prev[0]
+    let dy = next[1] - prev[1]
+    const len = Math.hypot(dx, dy)
+    if (len < 1e-6) {
+      dx = 1
+      dy = 0
+    } else {
+      dx /= len
+      dy /= len
+    }
+    const nx = -dy
+    const ny = dx
+    const half = widths[i] / 2
+    left.push([pts[i][0] + nx * half, pts[i][1] + ny * half])
+    right.push([pts[i][0] - nx * half, pts[i][1] - ny * half])
+  }
+  right.reverse()
+  return [...left, ...right]
+}
+
+/** 箭头端点的几何信息（canvas 与 SVG 共用，保证两种导出完全一致） */
+export function arrowheadGeometry(pts: Point[], el: PbElement, which: 'start' | 'end') {
+  const style = (which === 'start' ? el.startArrowhead : el.endArrowhead) ?? 'none'
+  if (style === 'none' || pts.length < 2) return null
+  const tip = which === 'end' ? pts[pts.length - 1] : pts[0]
+  const inner = which === 'end' ? pts[pts.length - 2] : pts[1]
+  const angle = Math.atan2(tip[1] - inner[1], tip[0] - inner[0])
+  const lineLen = Math.hypot(tip[0] - inner[0], tip[1] - inner[1])
   const size = clamp(10 + el.strokeWidth * 3, 10, Math.max(10, Math.min(34, lineLen * 0.6)))
   const spread = Math.PI / 7
   const a: Point = [tip[0] - size * Math.cos(angle - spread), tip[1] - size * Math.sin(angle - spread)]
   const b: Point = [tip[0] - size * Math.cos(angle + spread), tip[1] - size * Math.sin(angle + spread)]
-  const rc = getRough(info)
+  return { style, tip, inner, angle, size, a, b }
+}
+
+function drawArrowHeads(info: DrawInfo, points: Point[], el: PbElement, opts: Options) {
   const headOpts: Options = { ...opts, fill: undefined, roughness: Math.min(el.roughness, 1) }
-  rc.linearPath([a, tip], headOpts)
-  rc.linearPath([b, tip], headOpts)
+  const rc = getRough(info)
+  const { ctx } = info
+  const color = isTransparent(el.strokeColor) ? undefined : themeColor(el.strokeColor, info.theme)
+  for (const which of ['start', 'end'] as const) {
+    const geo = arrowheadGeometry(points, el, which)
+    if (!geo) continue
+    switch (geo.style) {
+      case 'arrow':
+        rc.linearPath([geo.a, geo.tip], headOpts)
+        rc.linearPath([geo.b, geo.tip], headOpts)
+        break
+      case 'triangle': {
+        ctx.save()
+        if (color) ctx.fillStyle = color
+        ctx.beginPath()
+        ctx.moveTo(geo.tip[0], geo.tip[1])
+        ctx.lineTo(geo.a[0], geo.a[1])
+        ctx.lineTo(geo.b[0], geo.b[1])
+        ctx.closePath()
+        ctx.fill()
+        ctx.restore()
+        break
+      }
+      case 'bar': {
+        ctx.save()
+        if (color) ctx.strokeStyle = color
+        ctx.lineWidth = Math.max(el.strokeWidth, 1)
+        ctx.lineCap = 'round'
+        ctx.beginPath()
+        ctx.moveTo(geo.a[0], geo.a[1])
+        ctx.lineTo(geo.b[0], geo.b[1])
+        ctx.stroke()
+        ctx.restore()
+        break
+      }
+      case 'dot': {
+        ctx.save()
+        if (color) ctx.fillStyle = color
+        ctx.beginPath()
+        ctx.arc(geo.tip[0], geo.tip[1], geo.size * 0.3, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+        break
+      }
+      default:
+        break
+    }
+  }
 }
 
 const FRAME_TITLE_HEIGHT = 24
@@ -178,18 +259,33 @@ export function drawElementShape(info: DrawInfo, el: PbElement) {
         }
       }
       rc.linearPath(pts as Point[], opts)
-      if (el.type === 'arrow') drawArrowHead(info, pts as Point[], el, opts)
+      drawArrowHeads(info, pts as Point[], el, opts)
       break
     }
     case 'freedraw': {
       const pts = el.points
       if (pts.length < 2) break
+      const widths = freedrawWidths(el)
       ctx.strokeStyle = themeColor(el.strokeColor, info.theme)
       ctx.lineWidth = el.strokeWidth
       ctx.lineCap = 'round'
       ctx.lineJoin = 'round'
-      drawLinear(ctx, pts as Point[])
-      ctx.stroke()
+      if (widths) {
+        // 有笔锋数据：按每点笔宽画闭合轮廓（PNG / SVG / 屏幕完全一致）
+        const poly = freedrawOutline(
+          pts as Point[],
+          widths.map((w) => w * el.strokeWidth),
+        )
+        ctx.fillStyle = themeColor(el.strokeColor, info.theme)
+        ctx.beginPath()
+        ctx.moveTo(poly[0][0], poly[0][1])
+        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1])
+        ctx.closePath()
+        ctx.fill()
+      } else {
+        drawLinear(ctx, pts as Point[])
+        ctx.stroke()
+      }
       break
     }
     case 'text': {

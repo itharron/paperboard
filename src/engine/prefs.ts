@@ -1,0 +1,220 @@
+/**
+ * 用户偏好：全部持久化到 localStorage，改动即时生效。
+ * 只放「跨会话」的界面/输入习惯，不含场景数据。
+ */
+import type { ArrowheadStyle, BackgroundPattern, FillStyle, GuideMode, StrokeStyle, ThemePref } from './types'
+
+export const PREF_KEY = 'paperboard:prefs:v1'
+/** 旧版本只存过主题，迁移时读它 */
+const LEGACY_THEME_KEY = 'paperboard:theme'
+
+export interface SnapPreferences {
+  /** 总开关 */
+  enabled: boolean
+  /** 吸附到元素（对齐元素的边/中心） */
+  objectSnap: boolean
+  /** 吸附到网格（吸附到背景图案的格线） */
+  gridSnap: boolean
+  /** 等距吸附（与其它元素保持同样间隔） */
+  equalSpacing: boolean
+  /** 吸附阈值（屏幕像素，4–20） */
+  threshold: number
+  /** 参考线显示方式 */
+  guide: GuideMode
+}
+
+export interface DefaultStylePreferences {
+  strokeColor: string
+  backgroundColor: string
+  fillStyle: FillStyle
+  strokeWidth: number
+  strokeStyle: StrokeStyle
+  roughness: number
+  fontSize: number
+  fontFamily: number
+  startArrowhead: ArrowheadStyle
+  endArrowhead: ArrowheadStyle
+}
+
+export interface Preferences {
+  theme: ThemePref
+  pattern: BackgroundPattern
+  /** 背景图案密度（场景单位，4–200） */
+  gridDensity: number
+  snap: SnapPreferences
+  /** 笔锋强度 0–100 */
+  penStrength: number
+  /** 粘滞工具：画完不弹回选择 */
+  stickyTool: boolean
+  defaultStyle: DefaultStylePreferences
+  /** 撤销步数上限 */
+  undoLimit: number
+  /** 自动快照间隔（秒） */
+  autosaveInterval: number
+  exportScale: number
+  exportTransparent: boolean
+  /** 减少动效：激光不淡出、吸附高亮不闪 */
+  reduceMotion: boolean
+  /** 显示缩放比与元素数 */
+  showStats: boolean
+}
+
+export const GRID_DENSITY_PRESETS = [10, 16, 20, 32]
+export const GRID_DENSITY_MIN = 4
+export const GRID_DENSITY_MAX = 200
+
+export const DEFAULT_PREFS: Preferences = {
+  theme: 'light',
+  pattern: 'dots',
+  gridDensity: 20,
+  snap: {
+    enabled: true,
+    objectSnap: true,
+    gridSnap: false,
+    equalSpacing: false,
+    threshold: 8,
+    guide: 'off',
+  },
+  penStrength: 55,
+  stickyTool: false,
+  defaultStyle: {
+    strokeColor: '#1e1e1e',
+    backgroundColor: 'transparent',
+    fillStyle: 'solid',
+    strokeWidth: 2,
+    strokeStyle: 'solid',
+    roughness: 1,
+    fontSize: 20,
+    fontFamily: 1,
+    startArrowhead: 'none',
+    endArrowhead: 'arrow',
+  },
+  undoLimit: 100,
+  autosaveInterval: 90,
+  exportScale: 2,
+  exportTransparent: false,
+  reduceMotion: false,
+  showStats: true,
+}
+
+const clampNum = (v: unknown, min: number, max: number, fallback: number) => {
+  const n = Number(v)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
+  allowed.includes(v as T) ? (v as T) : fallback
+
+export const PATTERN_LIST: { value: BackgroundPattern; label: string }[] = [
+  { value: 'none', label: '无' },
+  { value: 'dots', label: '点阵' },
+  { value: 'grid-fine', label: '细网格' },
+  { value: 'grid-bold', label: '粗网格' },
+  { value: 'isometric', label: '等距网格' },
+  { value: 'ruled', label: '横线纸' },
+]
+
+export const GUIDE_LIST: { value: GuideMode; label: string }[] = [
+  { value: 'off', label: '完全关闭' },
+  { value: 'short', label: '短线段（约 40px）' },
+  { value: 'full', label: '完整贯穿线' },
+]
+
+export const ARROWHEAD_LIST: { value: ArrowheadStyle; label: string }[] = [
+  { value: 'none', label: '无' },
+  { value: 'arrow', label: '箭头' },
+  { value: 'triangle', label: '实心三角' },
+  { value: 'bar', label: '横杠' },
+  { value: 'dot', label: '圆点' },
+]
+
+/** 补齐/纠正外部传入的偏好（含旧版本迁移） */
+export function normalizePreferences(raw: unknown): Preferences {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<Preferences> & {
+    snap?: Partial<SnapPreferences>
+    defaultStyle?: Partial<DefaultStylePreferences>
+  }
+  const snap: Partial<SnapPreferences> = (obj.snap ?? {}) as Partial<SnapPreferences>
+  const ds: Partial<DefaultStylePreferences> = (obj.defaultStyle ?? {}) as Partial<DefaultStylePreferences>
+  const base = DEFAULT_PREFS
+  return {
+    theme: oneOf(obj.theme, ['light', 'dark', 'system'] as const, base.theme),
+    pattern: oneOf(
+      obj.pattern,
+      ['none', 'dots', 'grid-fine', 'grid-bold', 'isometric', 'ruled'] as const,
+      base.pattern,
+    ),
+    gridDensity: Math.round(clampNum(obj.gridDensity, GRID_DENSITY_MIN, GRID_DENSITY_MAX, base.gridDensity)),
+    snap: {
+      enabled: typeof snap.enabled === 'boolean' ? snap.enabled : base.snap.enabled,
+      objectSnap: typeof snap.objectSnap === 'boolean' ? snap.objectSnap : base.snap.objectSnap,
+      gridSnap: typeof snap.gridSnap === 'boolean' ? snap.gridSnap : base.snap.gridSnap,
+      equalSpacing: typeof snap.equalSpacing === 'boolean' ? snap.equalSpacing : base.snap.equalSpacing,
+      threshold: Math.round(clampNum(snap.threshold, 4, 20, base.snap.threshold)),
+      guide: oneOf(snap.guide, ['off', 'short', 'full'] as const, base.snap.guide),
+    },
+    penStrength: Math.round(clampNum(obj.penStrength, 0, 100, base.penStrength)),
+    stickyTool: typeof obj.stickyTool === 'boolean' ? obj.stickyTool : base.stickyTool,
+    defaultStyle: {
+      strokeColor: typeof ds.strokeColor === 'string' ? ds.strokeColor : base.defaultStyle.strokeColor,
+      backgroundColor:
+        typeof ds.backgroundColor === 'string' ? ds.backgroundColor : base.defaultStyle.backgroundColor,
+      fillStyle: oneOf(ds.fillStyle, ['solid', 'hachure', 'cross-hatch'] as const, base.defaultStyle.fillStyle),
+      strokeWidth: clampNum(ds.strokeWidth, 1, 16, base.defaultStyle.strokeWidth),
+      strokeStyle: oneOf(ds.strokeStyle, ['solid', 'dashed', 'dotted'] as const, base.defaultStyle.strokeStyle),
+      roughness: clampNum(ds.roughness, 0, 2, base.defaultStyle.roughness),
+      fontSize: Math.round(clampNum(ds.fontSize, 8, 96, base.defaultStyle.fontSize)),
+      fontFamily: Math.round(clampNum(ds.fontFamily, 1, 3, base.defaultStyle.fontFamily)),
+      startArrowhead: oneOf(
+        ds.startArrowhead,
+        ['none', 'arrow', 'triangle', 'bar', 'dot'] as const,
+        base.defaultStyle.startArrowhead,
+      ),
+      endArrowhead: oneOf(
+        ds.endArrowhead,
+        ['none', 'arrow', 'triangle', 'bar', 'dot'] as const,
+        base.defaultStyle.endArrowhead,
+      ),
+    },
+    undoLimit: Math.round(clampNum(obj.undoLimit, 10, 500, base.undoLimit)),
+    autosaveInterval: Math.round(clampNum(obj.autosaveInterval, 15, 900, base.autosaveInterval)),
+    exportScale: clampNum(obj.exportScale, 1, 4, base.exportScale),
+    exportTransparent:
+      typeof obj.exportTransparent === 'boolean' ? obj.exportTransparent : base.exportTransparent,
+    reduceMotion: typeof obj.reduceMotion === 'boolean' ? obj.reduceMotion : base.reduceMotion,
+    showStats: typeof obj.showStats === 'boolean' ? obj.showStats : base.showStats,
+  }
+}
+
+export function loadPreferences(): Preferences {
+  try {
+    const text = localStorage.getItem(PREF_KEY)
+    if (text) return normalizePreferences(JSON.parse(text))
+    // 旧版本只有主题开关，迁移一次
+    const legacy = localStorage.getItem(LEGACY_THEME_KEY)
+    if (legacy === 'dark' || legacy === 'light') {
+      return normalizePreferences({ ...DEFAULT_PREFS, theme: legacy })
+    }
+  } catch {
+    /* localStorage 不可用时用默认值 */
+  }
+  return normalizePreferences(null)
+}
+
+export function savePreferences(prefs: Preferences) {
+  try {
+    localStorage.setItem(PREF_KEY, JSON.stringify(prefs))
+  } catch {
+    /* 忽略配额/隐私模式错误 */
+  }
+}
+
+/** 系统主题（跟随系统时使用） */
+export function systemPrefersDark(): boolean {
+  try {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches
+  } catch {
+    return false
+  }
+}

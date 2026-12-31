@@ -2,7 +2,7 @@
 import { computed, inject } from 'vue'
 import Icon from './Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
-import type { ElementStyle, FillStyle, StrokeStyle, TextAlign } from '../engine/types'
+import type { ArrowheadStyle, ElementStyle, FillStyle, StrokeStyle, TextAlign } from '../engine/types'
 
 const boardRef = inject(BOARD_KEY)!
 const snap = inject(SNAP_KEY)!
@@ -16,6 +16,29 @@ const showTextFields = computed(
   () => (snap.value?.hasTextSelected ?? false) || snap.value?.tool === 'text',
 )
 const showFill = computed(() => style.value.backgroundColor !== 'transparent')
+const showArrowFields = computed(() => {
+  const s = snap.value
+  if (!s) return false
+  if (s.tool === 'arrow' || s.tool === 'line') return true
+  return s.selection.some((id) => {
+    const el = boardRef.value?.scene.get(id)
+    return el?.type === 'arrow' || el?.type === 'line'
+  })
+})
+const showPenFields = computed(() => {
+  const s = snap.value
+  if (!s) return false
+  if (s.tool === 'freedraw') return true
+  return s.selection.some((id) => boardRef.value?.scene.get(id)?.type === 'freedraw')
+})
+const penStrength = computed(() => snap.value?.prefs.penStrength ?? 0)
+const ARROWHEADS: { value: ArrowheadStyle; label: string }[] = [
+  { value: 'none', label: '无' },
+  { value: 'arrow', label: '箭头' },
+  { value: 'triangle', label: '三角' },
+  { value: 'bar', label: '横杠' },
+  { value: 'dot', label: '圆点' },
+]
 
 function apply(patch: Partial<ElementStyle>, key?: string) {
   boardRef.value?.setStyle(patch, key)
@@ -233,6 +256,48 @@ const roughnessLevels = [
         </button>
       </div>
     </div>
+
+    <!-- 箭头样式 -->
+    <template v-if="showArrowFields">
+      <div class="field">
+        <div class="field-label">箭头样式</div>
+        <div class="pref-row">
+          <select
+            class="text-input"
+            style="height: 26px"
+            :value="style.startArrowhead"
+            @change="apply({ startArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'startArrowhead')"
+          >
+            <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">起点：{{ a.label }}</option>
+          </select>
+          <select
+            class="text-input"
+            style="height: 26px"
+            :value="style.endArrowhead"
+            @change="apply({ endArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'endArrowhead')"
+          >
+            <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">终点：{{ a.label }}</option>
+          </select>
+        </div>
+      </div>
+    </template>
+
+    <!-- 笔锋 -->
+    <template v-if="showPenFields">
+      <div class="field">
+        <div class="field-label"><span>笔锋强度</span><span>{{ penStrength }}</span></div>
+        <div class="slider-row">
+          <input
+            type="range"
+            min="0"
+            max="100"
+            step="1"
+            :value="penStrength"
+            @input="boardRef?.setPenStrength(Number(($event.target as HTMLInputElement).value))"
+          />
+        </div>
+      </div>
+    </template>
 
     <!-- 文本 -->
     <template v-if="showTextFields">

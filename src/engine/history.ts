@@ -96,6 +96,11 @@ export class History {
     this.onChange()
   }
 
+  /** 缩小上限后裁掉多余的历史（偏好里改撤销步数时调用） */
+  trim() {
+    while (this.undoStack.length > this.limit) this.undoStack.shift()
+  }
+
   /** 给外部展示用 */
   get size() {
     return this.undoStack.length

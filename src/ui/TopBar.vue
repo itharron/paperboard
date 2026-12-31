@@ -8,12 +8,22 @@ const snap = inject(SNAP_KEY)!
 const menuOpen = ref(false)
 
 const emit = defineEmits<{
-  dialog: [name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'command']
+  dialog: [name: 'export' | 'share' | 'snapshots' | 'help' | 'library' | 'command' | 'prefs']
   theme: []
 }>()
 
 const theme = computed(() => snap.value?.theme ?? 'light')
-const gridMode = computed(() => snap.value?.gridMode ?? 1)
+const patternLabel = computed(() => {
+  const map: Record<string, string> = {
+    none: '无',
+    dots: '点阵',
+    'grid-fine': '细网格',
+    'grid-bold': '粗网格',
+    isometric: '等距网格',
+    ruled: '横线纸',
+  }
+  return map[snap.value?.pattern ?? 'dots'] ?? '点阵'
+})
 const readOnly = computed(() => snap.value?.readOnly ?? false)
 const savedLabel = computed(() => {
   const ts = snap.value?.savedAt
@@ -69,6 +79,9 @@ function newDocument() {
         <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'help'))">
           <Icon name="keyboard" :size="16" /><span>快捷键</span>
         </button>
+        <button class="icon-btn" style="width: 100%; justify-content: flex-start; gap: 8px; padding: 0 8px" @click="menuAction(() => emit('dialog', 'prefs'))">
+          <Icon name="settings" :size="16" /><span>偏好设置</span>
+        </button>
       </div>
     </div>
 
@@ -82,14 +95,17 @@ function newDocument() {
       <div class="divider-v"></div>
       <button
         class="icon-btn"
-        :title="`网格背景：${['关闭', '细点阵', '大网格'][gridMode]}`"
-        :class="{ 'is-active': gridMode > 0 }"
-        @click="boardRef?.cycleGridMode()"
+        :title="`背景图案：${patternLabel}（点击切换）`"
+        :class="{ 'is-active': (snap?.pattern ?? 'none') !== 'none' }"
+        @click="boardRef?.cyclePattern()"
       >
         <Icon name="grid" :size="18" />
       </button>
       <button class="icon-btn" :title="theme === 'dark' ? '切换到浅色' : '切换到深色'" @click="emit('theme')">
         <Icon :name="theme === 'dark' ? 'sun' : 'moon'" :size="18" />
+      </button>
+      <button class="icon-btn" title="偏好设置" @click="emit('dialog', 'prefs')">
+        <Icon name="settings" :size="18" />
       </button>
       <div class="divider-v"></div>
       <button class="icon-btn" title="导出图片 — Ctrl+Shift+E" @click="emit('dialog', 'export')">
