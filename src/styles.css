@@ -342,6 +342,24 @@ select {
   color: var(--accent);
 }
 
+/* 面板折叠后的重新展开入口 */
+.style-panel-reopen {
+  position: absolute;
+  left: 64px;
+  top: 64px;
+  z-index: 19;
+  width: 26px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+}
+
+.style-panel-reopen:hover {
+  color: var(--text);
+}
+
 .field {
   display: flex;
   flex-direction: column;

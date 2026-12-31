@@ -230,10 +230,23 @@ async function main() {
   )
   await screenshot('24-prefs-dedup-bg')
 
-  // 关闭弹窗，属性面板在未选中时成为默认样式入口
+  // 关闭弹窗。属性面板改为按工具/元素 schema 条件渲染：选择工具空选中不渲染绘制属性
   await evaluate(`document.querySelector('.dialog-header .icon-btn').click(); 1`)
   await sleep(350)
   await evaluate('__paperboard.clearSelection(); __paperboard.setTool("selection"); 1')
+  await sleep(200)
+  const emptySelPanel = await evaluate(`({
+    panels: document.querySelectorAll('.style-panel').length,
+    fields: document.querySelectorAll('.style-panel .field').length,
+  })`)
+  check(
+    '选择工具未选中元素：属性面板不渲染任何绘制属性',
+    emptySelPanel.panels === 0 && emptySelPanel.fields === 0,
+    `面板节点=${emptySelPanel.panels}，字段=${emptySelPanel.fields}`,
+  )
+
+  // 绘制工具下的空选中状态才是「新元素默认样式」入口
+  await evaluate('__paperboard.setTool("rectangle"); 1')
   await sleep(200)
   const panelProbe = await evaluate(`(() => {
     const title = document.querySelector('.style-panel .style-panel-title')?.textContent ?? ''
@@ -249,7 +262,7 @@ async function main() {
     stored: (JSON.parse(localStorage.getItem('paperboard:prefs:v1') || '{}').defaultStyle || {}).strokeColor ?? null,
   })`)
   check(
-    '属性面板空选中时标题为「新元素默认样式」',
+    '绘制工具空选中时标题为「新元素默认样式」',
     panelProbe.title.includes('新元素默认样式'),
     `标题=${panelProbe.title}`,
   )

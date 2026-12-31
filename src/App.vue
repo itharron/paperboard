@@ -40,8 +40,17 @@ const tool = computed(() => snap.value?.tool ?? 'selection')
 const showStylePanel = computed(() => {
   if (!snap.value) return false
   const s = snap.value
+  if (s.readOnly) return s.hasSelection && s.prefs.showStylePanel
+  const usable = s.tool !== 'hand' && s.tool !== 'laser'
+  return usable && s.prefs.showStylePanel
+})
+
+/** 面板当前是否可用（折叠状态下据此显示重新展开的按钮） */
+const stylePanelUsable = computed(() => {
+  const s = snap.value
+  if (!s) return false
   if (s.readOnly) return s.hasSelection
-  return s.tool !== 'hand' && s.tool !== 'laser' && s.tool !== 'eraser'
+  return s.tool !== 'hand' && s.tool !== 'laser'
 })
 
 const hint = computed(() => {
@@ -236,6 +245,14 @@ onBeforeUnmount(() => {
 
     <Toolbar />
     <StylePanel v-if="showStylePanel" />
+    <button
+      v-else-if="stylePanelUsable && !readOnly"
+      class="style-panel-reopen panel"
+      title="展开属性面板 Ctrl+Shift+P"
+      @click="boardRef?.toggleStylePanel()"
+    >
+      <Icon name="chevronDown" :size="14" style="transform: rotate(-90deg)" />
+    </button>
 
     <div v-if="readOnly" class="readonly-banner panel">
       <span class="dot"></span>

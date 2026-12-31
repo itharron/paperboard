@@ -58,6 +58,10 @@ export interface Preferences {
   snap: SnapPreferences
   /** 笔锋强度 0–100 */
   penStrength: number
+  /** 属性面板是否展开（折叠状态跨会话保留） */
+  showStylePanel: boolean
+  /** 橡皮尺寸（屏幕像素，4–64） */
+  eraserSize: number
   /** 粘滞工具：画完不弹回选择 */
   stickyTool: boolean
   defaultStyle: DefaultStylePreferences
@@ -115,6 +119,8 @@ export const DEFAULT_PREFS: Preferences = {
     guide: 'off',
   },
   penStrength: 55,
+  showStylePanel: true,
+  eraserSize: 12,
   stickyTool: true,
   defaultStyle: {
     strokeColor: '#1e1e1e',
@@ -201,6 +207,8 @@ export function normalizePreferences(raw: unknown): Preferences {
       guide: oneOf(snap.guide, ['off', 'short', 'full'] as const, base.snap.guide),
     },
     penStrength: Math.round(clampNum(obj.penStrength, 0, 100, base.penStrength)),
+    showStylePanel: typeof obj.showStylePanel === 'boolean' ? obj.showStylePanel : base.showStylePanel,
+    eraserSize: Math.round(clampNum(obj.eraserSize, 4, 64, base.eraserSize)),
     stickyTool: typeof obj.stickyTool === 'boolean' ? obj.stickyTool : base.stickyTool,
     defaultStyle: {
       strokeColor: typeof ds.strokeColor === 'string' ? ds.strokeColor : base.defaultStyle.strokeColor,

@@ -756,6 +756,19 @@ export class Board {
     this.setPrefs({ penStrength: Math.round(clamp(v, 0, 100)) })
   }
 
+  setEraserSize(v: number) {
+    this.setPrefs({ eraserSize: Math.round(clamp(v, 4, 64)) })
+  }
+
+  /** 属性面板显隐（持久化，Ctrl/Cmd+Shift+P） */
+  setShowStylePanel(v: boolean) {
+    this.setPrefs({ showStylePanel: v })
+  }
+
+  toggleStylePanel() {
+    this.setPrefs({ showStylePanel: !this.prefs.showStylePanel })
+  }
+
   setStickyTool(v: boolean) {
     this.setPrefs({ stickyTool: v })
   }
@@ -1944,8 +1957,12 @@ export class Board {
     ix: Extract<Interaction, { kind: 'resize' }>,
     sceneX: number,
     sceneY: number,
-    keepAspect: boolean,
+    shiftKey: boolean,
   ) {
+    // 图片：拖角手柄默认等比缩放（Shift 临时改为自由缩放）；其它元素：Shift 才等比
+    const corner = ix.handle.length === 2
+    const singleImage = ix.originals.length === 1 && ix.originals[0].type === 'image'
+    const keepAspect = singleImage && corner ? !shiftKey : shiftKey
     const local = sceneToFrameLocal(ix.frame, sceneX, sceneY)
     const newFrame = resizedFrame(ix.frame, ix.handle, local.x, local.y, keepAspect)
     this.applyResize(ix.frame, newFrame, ix.originals)
@@ -2387,8 +2404,9 @@ export class Board {
   }
 
   private eraseAt(sceneX: number, sceneY: number) {
+    const radius = this.prefs.eraserSize / this.viewport.zoom
     if (this.eraserMode === 'element') {
-      const hits = getElementsAtPosition(this.scene.elements, sceneX, sceneY, 8 / this.viewport.zoom)
+      const hits = getElementsAtPosition(this.scene.elements, sceneX, sceneY, radius)
       if (!hits.length) return
       const ids = hits.map((el) => el.id)
       const ix = this.interaction
@@ -2402,7 +2420,6 @@ export class Board {
     }
 
     // 笔迹擦除：只处理 freedraw
-    const radius = 10 / this.viewport.zoom
     const targets = this.scene.elements.filter(
       (el) => el.type === 'freedraw' && boundsContainPoint(getElementBounds(el, radius), sceneX, sceneY),
     )
@@ -2623,6 +2640,13 @@ export class Board {
           e.preventDefault()
           this.onRequestUI?.({ type: 'prefs' })
           return
+        case 'p':
+          if (e.shiftKey) {
+            e.preventDefault()
+            this.toggleStylePanel()
+            return
+          }
+          break
         case '0':
           e.preventDefault()
           this.resetZoom()

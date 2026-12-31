@@ -2,36 +2,144 @@
 import { computed, inject } from 'vue'
 import Icon from './Icon.vue'
 import { BOARD_KEY, SNAP_KEY } from './context'
-import type { ArrowheadStyle, ElementStyle, FillStyle, StrokeStyle, TextAlign } from '../engine/types'
+import type {
+  ArrowheadStyle,
+  ElementStyle,
+  ElementType,
+  FillStyle,
+  StrokeStyle,
+  TextAlign,
+} from '../engine/types'
 
 const boardRef = inject(BOARD_KEY)!
 const snap = inject(SNAP_KEY)!
+
+/** 面板可渲染的字段 */
+type StyleField =
+  | 'strokeColor'
+  | 'backgroundColor'
+  | 'fillStyle'
+  | 'strokeWidth'
+  | 'strokeStyle'
+  | 'roughness'
+  | 'opacity'
+  | 'roundness'
+  | 'arrowheads'
+  | 'fontSize'
+  | 'fontFamily'
+  | 'textAlign'
+  | 'penStrength'
+  | 'eraserSize'
+
+/** 固定排列顺序：多选取并集时渲染次序也稳定 */
+const FIELD_ORDER: StyleField[] = [
+  'fontSize',
+  'fontFamily',
+  'strokeColor',
+  'backgroundColor',
+  'fillStyle',
+  'strokeWidth',
+  'strokeStyle',
+  'roughness',
+  'opacity',
+  'roundness',
+  'arrowheads',
+  'textAlign',
+  'penStrength',
+  'eraserSize',
+]
+
+/** 矩形/菱形/椭圆共用的那套 */
+const SHAPE_FIELDS: StyleField[] = [
+  'strokeColor',
+  'backgroundColor',
+  'fillStyle',
+  'strokeWidth',
+  'strokeStyle',
+  'roughness',
+  'opacity',
+]
+
+/** 每种元素声明自己支持的属性集合，面板只渲染集合内的项，集合外直接不渲染 */
+const TYPE_SCHEMA: Record<ElementType, StyleField[]> = {
+  rectangle: [...SHAPE_FIELDS, 'roundness'],
+  diamond: [...SHAPE_FIELDS],
+  ellipse: [...SHAPE_FIELDS],
+  freedraw: ['strokeColor', 'strokeWidth', 'opacity', 'penStrength'],
+  line: ['strokeColor', 'strokeWidth', 'strokeStyle', 'opacity'],
+  arrow: ['strokeColor', 'strokeWidth', 'strokeStyle', 'opacity', 'arrowheads'],
+  text: ['fontSize', 'fontFamily', 'strokeColor', 'opacity', 'textAlign'],
+  image: ['opacity'],
+  frame: [],
+}
+
+/** 绘制工具对应哪种元素（未选中元素时按它预览「新元素默认样式」） */
+const TOOL_TYPE: Partial<Record<string, ElementType>> = {
+  rectangle: 'rectangle',
+  ellipse: 'ellipse',
+  diamond: 'diamond',
+  arrow: 'arrow',
+  line: 'line',
+  freedraw: 'freedraw',
+  text: 'text',
+  image: 'image',
+}
 
 const STROKE_COLORS = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00']
 const BACKGROUND_COLORS = ['transparent', '#ffc9c9', '#b2f2bb', '#a5d8ff', '#ffec99']
 
 const style = computed<ElementStyle>(() => snap.value?.selectionStyle ?? snap.value!.style)
 const hasSelection = computed(() => snap.value?.hasSelection ?? false)
-const showTextFields = computed(
-  () => (snap.value?.hasTextSelected ?? false) || snap.value?.tool === 'text',
-)
-const showFill = computed(() => style.value.backgroundColor !== 'transparent')
-const showArrowFields = computed(() => {
+
+const selectedTypes = computed<ElementType[]>(() => {
   const s = snap.value
-  if (!s) return false
-  if (s.tool === 'arrow' || s.tool === 'line') return true
-  return s.selection.some((id) => {
+  if (!s) return []
+  const types = new Set<ElementType>()
+  for (const id of s.selection) {
     const el = boardRef.value?.scene.get(id)
-    return el?.type === 'arrow' || el?.type === 'line'
-  })
+    if (el) types.add(el.type)
+  }
+  return [...types]
 })
-const showPenFields = computed(() => {
+
+/** 当前上下文要显示的字段：擦除工具只给橡皮尺寸；否则按选中的元素类型（或当前工具的默认类型）取并集 */
+const fields = computed<StyleField[]>(() => {
   const s = snap.value
-  if (!s) return false
-  if (s.tool === 'freedraw') return true
-  return s.selection.some((id) => boardRef.value?.scene.get(id)?.type === 'freedraw')
+  if (!s) return []
+  if (s.tool === 'eraser') return ['eraserSize']
+  const types = s.hasSelection
+    ? selectedTypes.value
+    : TOOL_TYPE[s.tool]
+      ? [TOOL_TYPE[s.tool]!]
+      : []
+  if (!types.length) return []
+  const allowed = new Set<StyleField>()
+  for (const t of types) for (const f of TYPE_SCHEMA[t]) allowed.add(f)
+  return FIELD_ORDER.filter((f) => allowed.has(f))
 })
+
+const has = (field: StyleField) => fields.value.includes(field)
+/** 什么都没有就不占地方（例如选择工具未选中元素） */
+const visible = computed(() => fields.value.length > 0 || hasSelection.value)
+
+const title = computed(() => {
+  const s = snap.value
+  if (!s) return ''
+  if (s.hasSelection) return '已选中元素'
+  if (s.tool === 'eraser') return '橡皮'
+  return '新元素默认样式'
+})
+
+/** 只涉及文本时，描边色就是「文字色」 */
+const strokeLabel = computed(() => {
+  const s = snap.value
+  const types = s?.hasSelection ? selectedTypes.value : s && TOOL_TYPE[s.tool] ? [TOOL_TYPE[s.tool]!] : []
+  return types.length > 0 && types.every((t) => t === 'text') ? '文字色' : '描边'
+})
+
 const penStrength = computed(() => snap.value?.prefs.penStrength ?? 0)
+const eraserSize = computed(() => snap.value?.prefs.eraserSize ?? 12)
+
 const ARROWHEADS: { value: ArrowheadStyle; label: string }[] = [
   { value: 'none', label: '无' },
   { value: 'arrow', label: '箭头' },
@@ -82,16 +190,50 @@ const roughnessLevels = [
 </script>
 
 <template>
-  <div class="style-panel panel">
-    <!-- 未选中元素时，这个面板就是「新元素默认样式」的唯一入口 -->
+  <div v-if="visible" class="style-panel panel">
     <div class="style-panel-title">
-      <span>{{ hasSelection ? '已选中元素' : '新元素默认样式' }}</span>
-      <span v-if="hasSelection" class="tag">{{ snap?.selectedCount }} 项</span>
+      <span>{{ title }}</span>
+      <span style="display: flex; align-items: center; gap: 4px; pointer-events: auto">
+        <span v-if="hasSelection" class="tag">{{ snap?.selectedCount }} 项</span>
+        <button
+          class="icon-btn"
+          style="width: 20px; height: 20px"
+          title="收起属性面板 Ctrl+Shift+P"
+          @click="boardRef?.toggleStylePanel()"
+        >
+          <Icon name="chevronDown" :size="13" style="transform: rotate(90deg)" />
+        </button>
+      </span>
     </div>
 
-    <!-- 描边色 -->
-    <div class="field">
-      <div class="field-label">描边</div>
+    <!-- 字号 -->
+    <div v-if="has('fontSize')" class="field">
+      <div class="field-label">字号</div>
+      <div class="seg">
+        <button
+          v-for="fs in FONT_SIZES"
+          :key="fs.value"
+          :class="{ 'is-active': style.fontSize === fs.value }"
+          @click="apply({ fontSize: fs.value }, 'fontSize')"
+        >
+          {{ fs.label }}
+        </button>
+      </div>
+    </div>
+
+    <!-- 字体 -->
+    <div v-if="has('fontFamily')" class="field">
+      <div class="field-label">字体</div>
+      <div class="seg">
+        <button :class="{ 'is-active': style.fontFamily === 1 }" @click="apply({ fontFamily: 1 })">手写</button>
+        <button :class="{ 'is-active': style.fontFamily === 2 }" @click="apply({ fontFamily: 2 })">无衬线</button>
+        <button :class="{ 'is-active': style.fontFamily === 3 }" @click="apply({ fontFamily: 3 })">等宽</button>
+      </div>
+    </div>
+
+    <!-- 描边色 / 文字色 -->
+    <div v-if="has('strokeColor')" class="field">
+      <div class="field-label">{{ strokeLabel }}</div>
       <div class="swatches">
         <button
           v-for="color in STROKE_COLORS"
@@ -102,7 +244,7 @@ const roughnessLevels = [
           :title="color"
           @click="apply({ strokeColor: color }, 'strokeColor')"
         ></button>
-        <label class="swatch-custom" title="自定义描边色">
+        <label class="swatch-custom" :title="`自定义${strokeLabel}`">
           <span
             class="swatch"
             :style="{ background: style.strokeColor, border: 'none', width: '14px', height: '14px' }"
@@ -117,7 +259,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 填充色 -->
-    <div class="field">
+    <div v-if="has('backgroundColor')" class="field">
       <div class="field-label">背景</div>
       <div class="swatches">
         <button
@@ -149,7 +291,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 填充样式 -->
-    <div v-if="showFill" class="field">
+    <div v-if="has('fillStyle')" class="field">
       <div class="field-label">填充样式</div>
       <div class="seg">
         <button
@@ -177,7 +319,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 描边宽度 -->
-    <div class="field">
+    <div v-if="has('strokeWidth')" class="field">
       <div class="field-label">描边宽度</div>
       <div class="seg">
         <button
@@ -191,8 +333,8 @@ const roughnessLevels = [
       </div>
     </div>
 
-    <!-- 描边风格 -->
-    <div class="field">
+    <!-- 描边风格（虚线） -->
+    <div v-if="has('strokeStyle')" class="field">
       <div class="field-label">描边风格</div>
       <div class="seg">
         <button
@@ -220,7 +362,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 粗糙度 -->
-    <div class="field">
+    <div v-if="has('roughness')" class="field">
       <div class="field-label">粗糙度</div>
       <div class="seg">
         <button
@@ -235,7 +377,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 透明度 -->
-    <div class="field">
+    <div v-if="has('opacity')" class="field">
       <div class="field-label"><span>不透明度</span><span>{{ opacity }}%</span></div>
       <div class="slider-row">
         <input v-model.number="opacity" type="range" min="10" max="100" step="5" />
@@ -243,7 +385,7 @@ const roughnessLevels = [
     </div>
 
     <!-- 圆角 -->
-    <div class="field">
+    <div v-if="has('roundness')" class="field">
       <div class="field-label">圆角</div>
       <div class="seg">
         <button
@@ -263,86 +405,74 @@ const roughnessLevels = [
       </div>
     </div>
 
-    <!-- 箭头样式 -->
-    <template v-if="showArrowFields">
-      <div class="field">
-        <div class="field-label">箭头样式</div>
-        <div class="pref-row">
-          <select
-            class="text-input"
-            style="height: 26px"
-            :value="style.startArrowhead"
-            @change="apply({ startArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'startArrowhead')"
-          >
-            <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">起点：{{ a.label }}</option>
-          </select>
-          <select
-            class="text-input"
-            style="height: 26px"
-            :value="style.endArrowhead"
-            @change="apply({ endArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'endArrowhead')"
-          >
-            <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">终点：{{ a.label }}</option>
-          </select>
-        </div>
+    <!-- 箭头起点/终点 -->
+    <div v-if="has('arrowheads')" class="field">
+      <div class="field-label">箭头样式</div>
+      <div class="pref-row">
+        <select
+          class="text-input"
+          style="height: 26px"
+          :value="style.startArrowhead"
+          @change="apply({ startArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'startArrowhead')"
+        >
+          <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">起点：{{ a.label }}</option>
+        </select>
+        <select
+          class="text-input"
+          style="height: 26px"
+          :value="style.endArrowhead"
+          @change="apply({ endArrowhead: ($event.target as HTMLSelectElement).value as ArrowheadStyle }, 'endArrowhead')"
+        >
+          <option v-for="a in ARROWHEADS" :key="a.value" :value="a.value">终点：{{ a.label }}</option>
+        </select>
       </div>
-    </template>
+    </div>
 
-    <!-- 笔锋 -->
-    <template v-if="showPenFields">
-      <div class="field">
-        <div class="field-label"><span>笔锋强度</span><span>{{ penStrength }}</span></div>
-        <div class="slider-row">
-          <input
-            type="range"
-            min="0"
-            max="100"
-            step="1"
-            :value="penStrength"
-            @input="boardRef?.setPenStrength(Number(($event.target as HTMLInputElement).value))"
-          />
-        </div>
+    <!-- 文字对齐 -->
+    <div v-if="has('textAlign')" class="field">
+      <div class="field-label">对齐</div>
+      <div class="seg">
+        <button :class="{ 'is-active': style.textAlign === 'left' }" @click="setTextAlign('left')">
+          <Icon name="textLeft" :size="15" />
+        </button>
+        <button :class="{ 'is-active': style.textAlign === 'center' }" @click="setTextAlign('center')">
+          <Icon name="textCenter" :size="15" />
+        </button>
+        <button :class="{ 'is-active': style.textAlign === 'right' }" @click="setTextAlign('right')">
+          <Icon name="textRight" :size="15" />
+        </button>
       </div>
-    </template>
+    </div>
 
-    <!-- 文本 -->
-    <template v-if="showTextFields">
-      <div class="field">
-        <div class="field-label">字号</div>
-        <div class="seg">
-          <button
-            v-for="fs in FONT_SIZES"
-            :key="fs.value"
-            :class="{ 'is-active': style.fontSize === fs.value }"
-            @click="apply({ fontSize: fs.value }, 'fontSize')"
-          >
-            {{ fs.label }}
-          </button>
-        </div>
+    <!-- 笔锋强度 -->
+    <div v-if="has('penStrength')" class="field">
+      <div class="field-label"><span>笔锋强度</span><span>{{ penStrength }}</span></div>
+      <div class="slider-row">
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="1"
+          :value="penStrength"
+          @input="boardRef?.setPenStrength(Number(($event.target as HTMLInputElement).value))"
+        />
       </div>
-      <div class="field">
-        <div class="field-label">字体</div>
-        <div class="seg">
-          <button :class="{ 'is-active': style.fontFamily === 1 }" @click="apply({ fontFamily: 1 })">手写</button>
-          <button :class="{ 'is-active': style.fontFamily === 2 }" @click="apply({ fontFamily: 2 })">无衬线</button>
-          <button :class="{ 'is-active': style.fontFamily === 3 }" @click="apply({ fontFamily: 3 })">等宽</button>
-        </div>
+    </div>
+
+    <!-- 橡皮尺寸 -->
+    <div v-if="has('eraserSize')" class="field">
+      <div class="field-label"><span>橡皮尺寸</span><span>{{ eraserSize }}</span></div>
+      <div class="slider-row">
+        <input
+          type="range"
+          min="4"
+          max="64"
+          step="1"
+          :value="eraserSize"
+          @input="boardRef?.setEraserSize(Number(($event.target as HTMLInputElement).value))"
+        />
       </div>
-      <div class="field">
-        <div class="field-label">对齐</div>
-        <div class="seg">
-          <button :class="{ 'is-active': style.textAlign === 'left' }" @click="setTextAlign('left')">
-            <Icon name="textLeft" :size="15" />
-          </button>
-          <button :class="{ 'is-active': style.textAlign === 'center' }" @click="setTextAlign('center')">
-            <Icon name="textCenter" :size="15" />
-          </button>
-          <button :class="{ 'is-active': style.textAlign === 'right' }" @click="setTextAlign('right')">
-            <Icon name="textRight" :size="15" />
-          </button>
-        </div>
-      </div>
-    </template>
+    </div>
 
     <!-- 层级与操作 -->
     <template v-if="hasSelection">
