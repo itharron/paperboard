@@ -597,6 +597,115 @@ async function main() {
     `参考线 ${snapLines} 条，拖拽后中心差 ${Math.abs(bAfterCenterX - aCenterX).toFixed(2)}px`,
   )
 
+  /* ------------------------ 20. 框选多选 + frame 容器 ----------------------- */
+  await evaluate('__paperboard.newDocument(); __paperboard.resetZoom(); __paperboard.setTool("selection"); 1')
+  await sleep(150)
+  await press('r')
+  await drag(X(0.2), Y(0.2), X(0.3), Y(0.3))
+  await press('r')
+  await drag(X(0.4), Y(0.4), X(0.5), Y(0.5))
+  await keyNamed('Escape', 'Escape', 27)
+  await drag(X(0.15), Y(0.75), X(0.62), Y(0.2), 12)
+  const marqueeCount = await evaluate('__paperboard.snapshot().selection.length')
+  check('框选多选', marqueeCount === 2, `选中 ${marqueeCount} 个`)
+
+  await evaluate('__paperboard.createFrameFromSelection()')
+  await sleep(200)
+  const frameInfo = await evaluate(
+    '(() => { const f = __paperboard.scene.elements.find(e => e.type === "frame"); if (!f) return null; const kids = __paperboard.scene.elements.filter(e => e.frameId === f.id); return { x: f.x, y: f.y, w: f.width, h: f.height, kids: kids.length, kidX: kids[0]?.x ?? null } })()',
+  )
+  check(
+    '创建 frame 容器并收纳子元素',
+    !!frameInfo && frameInfo.kids === 2,
+    frameInfo ? `子元素 ${frameInfo.kids} 个` : '没有 frame',
+  )
+  if (frameInfo) {
+    // 先清空选择，避免点到的位置正好是选择框的控制点
+    await keyNamed('Escape', 'Escape', 27)
+    await sleep(120)
+    const grab = await evaluate(`__paperboard.toScreen(${frameInfo.x + frameInfo.w * 0.3}, ${frameInfo.y})`)
+    await drag(Math.round(grab[0]), Math.round(grab[1]), Math.round(grab[0]) + 60, Math.round(grab[1]))
+    const moved = await evaluate(
+      '(() => { const f = __paperboard.scene.elements.find(e => e.type === "frame"); const kid = __paperboard.scene.elements.find(e => e.frameId === f?.id); return { fx: f?.x ?? 0, kx: kid?.x ?? 0 } })()',
+    )
+    await evaluate('__paperboard.undo()')
+    await sleep(250)
+    const undone = await evaluate(
+      '(() => { const f = __paperboard.scene.elements.find(e => e.type === "frame"); const kid = __paperboard.scene.elements.find(e => e.frameId === f?.id); return kid ? kid.x : null })()',
+    )
+    check(
+      '拖动 frame 带动子元素（可撤销）',
+      Math.abs(moved.fx - frameInfo.x - 60) < 8 &&
+        Math.abs(moved.kx - frameInfo.kidX - 60) < 8 &&
+        undone !== null &&
+        Math.abs(undone - frameInfo.kidX) < 1,
+      `frame 位移 ${(moved.fx - frameInfo.x).toFixed(1)}px，子元素位移 ${(moved.kx - frameInfo.kidX).toFixed(1)}px，撤销后 ${undone?.toFixed(1)}`,
+    )
+  }
+
+  /* --------------------------- 21. 图片插入（base64） -------------------------- */
+  const imageResult = await evaluate(
+    `(async () => {
+      const c = document.createElement('canvas'); c.width = 16; c.height = 12;
+      const ctx = c.getContext('2d'); ctx.fillStyle = '#e03131'; ctx.fillRect(0, 0, 16, 12);
+      const blob = await (await fetch(c.toDataURL('image/png'))).blob();
+      await __paperboard.insertImageFile(new File([blob], 'dot.png', { type: 'image/png' }));
+      await new Promise((r) => setTimeout(r, 400));
+      const el = __paperboard.scene.elements.find((e) => e.type === 'image');
+      if (!el) return null;
+      const file = __paperboard.scene.files[el.fileId];
+      return { w: el.width, h: el.height, head: (file && file.dataURL || '').slice(0, 22) };
+    })()`,
+  )
+  check(
+    '插入图片（base64 存 files 字段）',
+    !!imageResult && imageResult.head.startsWith('data:image/png'),
+    imageResult ? `${imageResult.w.toFixed(0)}x${imageResult.h.toFixed(0)} ${imageResult.head}…` : '未插入',
+  )
+
+  /* ------------------------- 22. 图形库（内置/导出） ------------------------- */
+  const libLen = await evaluate('__paperboard.library.length')
+  const libInsert = await evaluate(
+    '(() => { const item = __paperboard.library[0]; const before = __paperboard.scene.elements.length; __paperboard.insertLibraryItem(item); return { before, after: __paperboard.scene.elements.length, expect: before + item.elements.length } })()',
+  )
+  await sleep(200)
+  await evaluate('__paperboard.exportLibraryFile()')
+  await sleep(700)
+  let libOk = false
+  let libDetail = '未找到导出文件'
+  const libFile = readdirSync(DOWNLOAD_DIR).find((f) => f.endsWith('.excalidrawlib'))
+  if (libFile) {
+    const json = JSON.parse(readFileSync(join(DOWNLOAD_DIR, libFile), 'utf8'))
+    libOk = json.type === 'excalidrawlib' && Array.isArray(json.library) && json.library.length === libLen
+    libDetail = `${libFile}，${json.library?.length} 个图形`
+  }
+  check(
+    '图形库（内置 10 个 / 插入 / 导出 .excalidrawlib）',
+    libLen === 10 && libInsert.after === libInsert.expect && libOk,
+    `库 ${libLen} 个；插入 ${libInsert.before}→${libInsert.after}；导出 ${libDetail}`,
+  )
+
+  /* --------------------------- 23. 命令面板（模糊搜索） -------------------------- */
+  // 焦点回到画布（避免落在样式面板的输入控件上）
+  await keyNamed('Escape', 'Escape', 27)
+  await evaluate('document.querySelector(".canvas-host")?.focus(); 1')
+  await sleep(120)
+  await press('k', 2)
+  await sleep(250)
+  const paletteOpen = await evaluate('!!document.querySelector(".palette-input")')
+  await send('Input.insertText', { text: '矩形' })
+  await sleep(250)
+  const paletteItems = await evaluate('document.querySelectorAll(".palette-item").length')
+  const firstLabel = await evaluate('document.querySelector(".palette-item.is-active .label")?.textContent ?? ""')
+  await keyNamed('Enter', 'Enter', 13)
+  await sleep(300)
+  const toolAfterPalette = await evaluate('__paperboard.tool')
+  check(
+    '命令面板（模糊搜索 + 执行）',
+    paletteOpen && paletteItems > 0 && toolAfterPalette === 'rectangle',
+    `输入「矩形」命中 ${paletteItems} 项，首项「${firstLabel}」，回车后工具=${toolAfterPalette}`,
+  )
+
   /* -------------------------------- 汇总 -------------------------------- */
   const failed = results.filter((r) => !r.ok)
   console.log(`\n共 ${results.length} 项，通过 ${results.length - failed.length} 项，失败 ${failed.length} 项`)

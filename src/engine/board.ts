@@ -669,7 +669,7 @@ export class Board {
 
   deleteSelection() {
     if (this.readOnly) return
-    const ids = [...this.selection]
+    const ids = this.withFrameChildren([...this.selection])
     if (!ids.length) return
     this.change('删除', ids, () => {
       detachArrowsFrom(this.scene.elements, new Set(ids))
@@ -1339,6 +1339,19 @@ export class Board {
     this.requestRender()
   }
 
+  /** frame 容器：选中 frame 时把它内部的元素一起带上（拖动/删除共用） */
+  private withFrameChildren(ids: string[]): string[] {
+    const out = [...ids]
+    for (const id of ids) {
+      const el = this.scene.get(id)
+      if (!el || el.type !== 'frame') continue
+      for (const child of this.scene.elements) {
+        if (child.frameId === id && !child.locked && !out.includes(child.id)) out.push(child.id)
+      }
+    }
+    return out
+  }
+
   private startDrag(sceneX: number, sceneY: number, duplicate: boolean) {
     let ids = [...this.selection]
     if (!ids.length) return
@@ -1351,12 +1364,12 @@ export class Board {
     if (duplicate) {
       this.beginIx('复制并移动', ids)
       const newIds = this.duplicateElements(ids)
-      ids = newIds
+      ids = this.withFrameChildren(newIds)
       this.setSelection(newIds)
-      this.ix && (this.ix.beforeIds = [...this.ix.beforeIds, ...newIds])
+      this.ix && (this.ix.beforeIds = [...this.ix.beforeIds, ...ids])
     } else {
-      this.beginIx('移动', movable)
-      ids = movable
+      ids = this.withFrameChildren(movable)
+      this.beginIx('移动', ids)
     }
     const originals = ids
       .map((id) => this.scene.get(id))
