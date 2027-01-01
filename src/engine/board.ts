@@ -1,4 +1,4 @@
-import {
+﻿import {
   DEFAULT_STYLE,
   appendFreedrawPoint,
   appendLinearPoint,
@@ -16,7 +16,7 @@ import {
 } from './element'
 import { History, deepClone, snapshotOf } from './history'
 import type { ElementSnapshot } from './history'
-import { getElementAtPosition, getElementsAtPosition, hitTestElement } from './hitTest'
+import { hitTestElement } from './hitTest'
 import { Scene } from './scene'
 import { Renderer, emptyOverlay } from './renderer'
 import type { Overlay, RenderConfig, SnapLine } from './renderer'
@@ -71,11 +71,10 @@ import {
   getSnapshot,
   listSnapshots,
   loadCurrent,
-  maybeSaveSnapshot,
-  saveCurrent,
   saveSnapshotNow,
   type SnapshotMeta,
 } from './storage'
+import { Persistence } from './persist'
 import { TextEditor } from './textEditor'
 import { createBrushState, hash01, stepBrush, type BrushState } from './brush'
 import { pinnedToolAt } from './toolLayout'
@@ -302,6 +301,10 @@ export class Board {
   private selectionRevealed = false
   private listeners = new Set<() => void>()
   private autosaveTimer: number | null = null
+  private autosaveIdleId: number | null = null
+  /** 已写入的最近一次快照时间（避免每次保存都去读 12 份快照） */
+  private lastSnapshotAt: number | null = null
+  private persistence = new Persistence()
   private lastSavedAt: number | null = null
   private clipboard: PbElement[] = []
   private lastManualPasteAt = 0
@@ -344,6 +347,8 @@ export class Board {
     this.detachEvents()
     if (this.rafId) cancelAnimationFrame(this.rafId)
     if (this.autosaveTimer) window.clearTimeout(this.autosaveTimer)
+    if (this.autosaveIdleId != null) window.cancelIdleCallback?.(this.autosaveIdleId)
+    this.persistence.dispose()
     this.listeners.clear()
     this.container.innerHTML = ''
   }
@@ -476,7 +481,11 @@ export class Board {
     const config = this.config()
     if (this.needsStatic) {
       this.needsStatic = false
-      this.renderer.renderStatic(this.scene, this.viewport, config, this.animatedIds, this.editingTextId)
+      // 瓦片是按预算逐块补画的：同步重绘时一次性补完，保证自动化/截图看到的是完整画面
+      let guard = 0
+      do {
+        this.renderer.renderStatic(this.scene, this.viewport, config, this.animatedIds, this.editingTextId)
+      } while (this.renderer.pendingTiles && ++guard < 32)
     }
     this.renderer.renderDynamic(this.scene, this.viewport, config, this.animatedIds, this.buildOverlay())
     this.notify()
@@ -511,7 +520,14 @@ export class Board {
       this.notify()
     }
     this.renderer.renderDynamic(this.scene, this.viewport, config, this.animatedIds, overlay)
-    if (this.laserTrails.length || this.interaction || overlay.snapHighlight) this.scheduleFrame()
+    if (
+      this.laserTrails.length ||
+      this.interaction ||
+      overlay.snapHighlight ||
+      this.renderer.pendingTiles
+    ) {
+      this.scheduleFrame()
+    }
   }
 
   private buildOverlay(): Overlay {
@@ -1772,7 +1788,7 @@ export class Board {
       }
     }
 
-    const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, { threshold })
+    const hit = this.scene.hitTest(sceneX, sceneY, { threshold })
     if (hit) {
       // 选择工具主动点击命中：此时才显示包围盒与手柄
       this.selectionRevealed = true
@@ -2030,7 +2046,7 @@ export class Board {
     const targets = this.selection.size
       ? this.getSelected().filter((el) => !el.locked && el.type !== 'frame')
       : (() => {
-          const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+          const hit = this.scene.hitTest(sceneX, sceneY, {
             threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
           })
           return hit && hit.type !== 'frame' && !hit.locked ? [hit] : []
@@ -2234,7 +2250,7 @@ export class Board {
     if (!ix) {
       // 悬停高亮
       if (this.tool === 'selection' && !this.readOnly && !this.editingTextId) {
-        const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+        const hit = this.scene.hitTest(sceneX, sceneY, {
           threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
         })
         const id = hit?.id ?? null
@@ -2885,7 +2901,7 @@ export class Board {
   private eraseAt(sceneX: number, sceneY: number) {
     const radius = this.prefs.eraserSize / this.viewport.zoom
     if (this.eraserMode === 'element') {
-      const hits = getElementsAtPosition(this.scene.elements, sceneX, sceneY, radius)
+      const hits = this.scene.hitTestAll(sceneX, sceneY, radius)
       if (!hits.length) return
       const ids = hits.map((el) => el.id)
       const ix = this.interaction
@@ -2963,7 +2979,7 @@ export class Board {
     if (this.tool !== 'selection') {
       if (this.tool === 'text') return
     }
-    const hit = getElementAtPosition(this.scene.elements, sceneX, sceneY, {
+    const hit = this.scene.hitTest(sceneX, sceneY, {
       threshold: HIT_TOLERANCE_PX / this.viewport.zoom,
     })
     if (hit) {
@@ -3457,20 +3473,55 @@ export class Board {
   private scheduleAutosave() {
     if (this.readOnly) return
     if (this.autosaveTimer) window.clearTimeout(this.autosaveTimer)
-    // 当前文档：停手 700ms 写回；历史快照按偏好里的「自动保存间隔」节流
+    if (this.autosaveIdleId != null) {
+      window.cancelIdleCallback?.(this.autosaveIdleId)
+      this.autosaveIdleId = null
+    }
+    // 当前文档：停手 700ms 后写回；历史快照按偏好里的「自动保存间隔」节流
     this.autosaveTimer = window.setTimeout(() => {
       this.autosaveTimer = null
-      void this.flushAutosave()
+      // 书写/拖拽进行中绝不抢主线程，等下一次空闲再来
+      if (this.interaction) {
+        this.scheduleAutosave()
+        return
+      }
+      const run = () => {
+        this.autosaveIdleId = null
+        if (this.interaction) {
+          this.scheduleAutosave()
+          return
+        }
+        void this.flushAutosave()
+      }
+      // 序列化本体已经在 Worker 里，这里再把「压点集」这一步挪到空闲期
+      if (typeof window.requestIdleCallback === 'function') {
+        this.autosaveIdleId = window.requestIdleCallback(run, { timeout: 1500 })
+      } else {
+        run()
+      }
     }, 700)
   }
 
-  async flushAutosave() {
+  /**
+   * 落库。mode='now' 走主线程同步路径（窗口关闭、手动保存时必须当场写完），
+   * 默认走 Worker：主线程只剩一次 TypedArray 拷贝。
+   */
+  async flushAutosave(mode: 'idle' | 'now' = 'idle') {
     if (this.readOnly) return
     try {
-      const doc = this.document()
-      await saveCurrent(doc)
-      await maybeSaveSnapshot(doc, false, this.prefs.autosaveInterval * 1000)
-      this.lastSavedAt = Date.now()
+      if (this.lastSnapshotAt == null) {
+        const snaps = await listSnapshots()
+        this.lastSnapshotAt = snaps[0]?.ts ?? 0
+      }
+      const interval = Math.max(5_000, this.prefs.autosaveInterval * 1000)
+      const snapshot = Date.now() - (this.lastSnapshotAt ?? 0) >= interval
+      const appState = this.buildAppState()
+      const result =
+        mode === 'now'
+          ? await this.persistence.saveOnMainThread(this.scene, appState, snapshot)
+          : await this.persistence.save(this.scene, appState, snapshot)
+      if (result.snapshot) this.lastSnapshotAt = result.at
+      this.lastSavedAt = result.at
       this.notify()
     } catch {
       /* IndexedDB 不可用时静默失败 */
@@ -3485,7 +3536,8 @@ export class Board {
     const doc = await getSnapshot(id)
     if (!doc) return
     this.loadDocument(parseDocument(doc), { resetViewport: false })
-    await this.flushAutosave()
+    this.lastSnapshotAt = Date.now()
+    await this.flushAutosave('now')
   }
 
   async saveSnapshot() {
@@ -3496,7 +3548,7 @@ export class Board {
   async saveFile() {
     const doc = this.document()
     downloadText(documentToJSON(doc), timestampForFilename('paperboard', 'excalidraw'))
-    await this.flushAutosave()
+    await this.flushAutosave('now')
   }
 
   async openFile() {

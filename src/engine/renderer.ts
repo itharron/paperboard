@@ -1,4 +1,4 @@
-﻿import { ACCENT_COLORS, elementCenter, sceneToScreen, themeColor, clamp } from './math'
+﻿import { ACCENT_COLORS, clamp, elementCenter, getElementBounds, sceneToScreen, themeColor } from './math'
 import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
 import type { SelectionFrame } from './handles'
 import { drawElementShape, paintFreedraw } from './shape'
@@ -15,6 +15,18 @@ const MAX_CANVAS_DIM = 4096
  * 与笔画总长无关（整条轮廓只在抬笔时算一次）。
  */
 const INK_TAIL_POINTS = 24
+
+/** 静止层瓦片：目标设备像素边长约 256，按缩放换算成场景单位 */
+const TILE_TARGET_PX = 384
+const TILE_PAD = 2
+/** 单次 renderStatic 里补画缺失瓦片的时间预算（脏瓦片不受预算限制） */
+const TILE_BUDGET_MS = 5
+const MAX_TILES = 160
+/** 瓦片栅格化倍率档位：相邻档位 ≤1.25 倍，跨档时用旧档位放大顶着，肉眼无接缝 */
+const TILE_SCALES = [
+  0.1, 0.125, 0.16, 0.2, 0.25, 0.32, 0.4, 0.5, 0.63, 0.8, 1, 1.25, 1.6, 2, 2.5, 3.2, 4, 5, 6.3, 8, 10,
+  12.6, 16, 20, 25,
+]
 
 export interface RenderConfig {
   theme: Theme
@@ -73,9 +85,24 @@ export function emptyOverlay(): Overlay {
   }
 }
 
-interface CacheEntry {
+interface CacheItem {
   canvas: HTMLCanvasElement
+  scale: number
+}
+
+interface CacheEntry {
   key: string
+  items: CacheItem[]
+}
+
+/** 元素位图允许的复用倍率误差（1.6 倍以内直接缩放贴图，不重算轮廓） */
+const REUSE_RATIO = Math.log(1.6)
+
+/** 一块静止层瓦片（场景坐标固定、按档位栅格化） */
+interface Tile {
+  canvas: HTMLCanvasElement
+  scale: number
+  dirty: boolean
 }
 
 function pickCacheScale(needed: number) {
@@ -85,9 +112,24 @@ function pickCacheScale(needed: number) {
   return CACHE_SCALES[CACHE_SCALES.length - 1]
 }
 
+function pickTileScale(needed: number) {
+  for (const s of TILE_SCALES) {
+    if (s >= needed) return s
+  }
+  return TILE_SCALES[TILE_SCALES.length - 1]
+}
+
+/** 瓦片边长（场景单位）：随缩放档位按 2 的幂切，保证同一档位内瓦片坐标稳定 */
+function tileSceneSize(scale: number) {
+  const power = Math.pow(2, Math.floor(Math.log2(Math.max(0.0625, scale))))
+  return clamp(Math.round(TILE_TARGET_PX / power), 128, 1536)
+}
+
 /**
  * 三层缓冲渲染：
- * - 静止层：仅场景/视口变化时整层重绘（带元素级离屏缓存，重绘成本≈drawImage 次数）
+ * - 静止层：场景/视口变化时重绘；内部按「场景瓦片 + 缩放档位」离屏缓存。
+ *   平移只重新贴图（不重画元素），单元素变更只重画它落到的 1–4 块瓦片，
+ *   缩放跨档时先用旧档位放大顶着，再用每帧预算逐块补画精确档位。
  * - 墨迹层：书写中的自由笔只把「新增的那一小段」描到这一层（成本与笔画总长无关）
  * - 动态层：每帧只清空自己，画拖拽中的元素与选择框等覆盖物
  */
@@ -115,6 +157,22 @@ export class Renderer {
   private cache = new Map<string, CacheEntry>()
   private images = new Map<string, HTMLImageElement>()
   private files: Record<string, BinaryFileData> = {}
+
+  /* ----------------------------- 静止层瓦片缓存 ----------------------------- */
+  /** coordKey(`tx,ty`) → 档位 → 瓦片 */
+  private tiles = new Map<string, Map<string, Tile>>()
+  private tileTotal = 0
+  private lastViewportKey = ''
+  private lastTileScene = 0
+  /** 内容变了但还没补画的瓦片数（>0 时上层需要继续排帧） */
+  pendingTiles = false
+  private needFullClear = true
+  /** 上一次静止层看到的元素状态（用于把「哪些元素变了」映射成「哪几块瓦片脏了」） */
+  private seenVersion = new Map<string, number>()
+  private seenBounds = new Map<string, Bounds>()
+  private seenAnimated = new Set<string>()
+  private seenHidden: string | null = null
+  private seenSceneVersion = -1
 
   onImageLoaded: ((fileId: string) => void) | null = null
 
@@ -166,12 +224,28 @@ export class Renderer {
       c.style.height = `${this.height}px`
     }
     this.cache.clear()
+    this.dropTiles()
+    this.needFullClear = true
     // 画布尺寸变了要整条重描墨迹（正常书写期间不会发生）
     this.inkViewport = ''
   }
 
+  /** 主题/图案/图片等全局性变化：元素位图与静止层瓦片全部作废 */
   clearCache() {
     this.cache.clear()
+    this.dropTiles()
+    this.needFullClear = true
+  }
+
+  private dropTiles() {
+    this.tiles.clear()
+    this.tileTotal = 0
+    this.seenVersion.clear()
+    this.seenBounds.clear()
+    this.seenAnimated.clear()
+    this.seenSceneVersion = -1
+    this.lastViewportKey = ''
+    this.pendingTiles = false
   }
 
   getImage = (fileId: string): HTMLImageElement | null => {
@@ -307,12 +381,24 @@ export class Renderer {
     return el.type === 'freedraw' ? PAD + el.strokeWidth / 2 : PAD
   }
 
-  private getCacheEntry(el: PbElement, zoom: number, theme: Theme, bgKey: string): HTMLCanvasElement | null {
-    const scale = this.effectiveScale(el, zoom * this.dpr)
+  private getCacheEntry(el: PbElement, needed: number, theme: Theme, bgKey: string): HTMLCanvasElement | null {
+    const scale = this.effectiveScale(el, needed)
     // 图案与密度也进 key：换背景图案时元素位图与静止层一起重建，避免残留旧网格
-    const key = `${el.versionNonce}|${el.seed}|${scale.toFixed(3)}|${theme}|${el.type}|${bgKey}`
+    const key = `${el.versionNonce}|${el.seed}|${theme}|${el.type}|${bgKey}`
     const cached = this.cache.get(el.id)
-    if (cached && cached.key === key) return cached.canvas
+    if (cached && cached.key === key) {
+      // 几何不变：就近档位的位图直接缩放复用，缩放不再逐元素重算轮廓
+      let best = cached.items[0]
+      let bestScore = Math.abs(Math.log(best.scale / scale))
+      for (let i = 1; i < cached.items.length; i++) {
+        const score = Math.abs(Math.log(cached.items[i].scale / scale))
+        if (score < bestScore) {
+          bestScore = score
+          best = cached.items[i]
+        }
+      }
+      if (best && bestScore <= REUSE_RATIO) return best.canvas
+    }
 
     if (el.type === 'image') {
       const img = el.fileId ? this.getImage(el.fileId) : null
@@ -327,12 +413,24 @@ export class Renderer {
     canvas.height = Math.max(1, Math.ceil(h * scale))
     const ctx = canvas.getContext('2d')!
     ctx.setTransform(scale, 0, 0, scale, pad * scale, pad * scale)
-    drawElementShape(
-      { canvas, ctx, theme, scale, getImage: this.getImage },
-      el,
-    )
+    drawElementShape({ canvas, ctx, theme, scale, getImage: this.getImage }, el)
+    const entry: CacheEntry = cached && cached.key === key ? cached : { key, items: [] }
+    entry.items.push({ canvas, scale })
+    // 只留最近的两档：缩放来回切换不会反复重算
+    if (entry.items.length > 2) {
+      let far = 0
+      let farScore = -1
+      for (let i = 0; i < entry.items.length; i++) {
+        const score = Math.abs(Math.log(entry.items[i].scale / scale))
+        if (score > farScore) {
+          farScore = score
+          far = i
+        }
+      }
+      entry.items.splice(far, 1)
+    }
     if (this.cache.size > MAX_CACHE_ENTRIES) this.cache.clear()
-    this.cache.set(el.id, { canvas, key })
+    this.cache.set(el.id, entry)
     return canvas
   }
 
@@ -346,13 +444,19 @@ export class Renderer {
     return Math.max(scale, 0.05)
   }
 
-  private drawElementCached(ctx: CanvasRenderingContext2D, el: PbElement, viewport: Viewport, config: RenderConfig) {
+  /** 在给定上下文（场景坐标系已设好）里画一个元素，优先贴离屏位图 */
+  private drawElementCached(
+    ctx: CanvasRenderingContext2D,
+    el: PbElement,
+    scale: number,
+    config: RenderConfig,
+  ) {
     const [cx, cy] = elementCenter(el)
     const pad = this.padFor(el)
     const halfW = el.width / 2 + pad
     const halfH = el.height / 2 + pad
     const bgKey = `${config.pattern}:${config.density}`
-    const cached = this.getCacheEntry(el, viewport.zoom, config.theme, bgKey)
+    const cached = this.getCacheEntry(el, scale, config.theme, bgKey)
     ctx.save()
     ctx.translate(cx, cy)
     if (el.angle) ctx.rotate(el.angle)
@@ -360,10 +464,7 @@ export class Renderer {
       ctx.drawImage(cached, -halfW, -halfH, halfW * 2, halfH * 2)
     } else {
       ctx.translate(-el.width / 2, -el.height / 2)
-      drawElementShape(
-        { canvas: ctx.canvas, ctx, theme: config.theme, scale: viewport.zoom * this.dpr, getImage: this.getImage },
-        el,
-      )
+      drawElementShape({ canvas: ctx.canvas, ctx, theme: config.theme, scale, getImage: this.getImage }, el)
     }
     ctx.restore()
   }
@@ -371,10 +472,17 @@ export class Renderer {
   /* -------------------------------- 背景图案 -------------------------------- */
 
   /**
-   * 六种背景图案。密度 = 格线间距（场景单位），随缩放变化。
-   * 图案与密度会进入元素缓存的 key，切换图案必定重绘静止层。
+   * 六种背景图案，在场景坐标下绘制（网格线固定在 density 的整数倍上，
+   * 与改前的屏幕空间画法等价：换算下来同样落在场景网格上））。
+   * 密度 = 格线间距（场景单位），因此瓦片缓存可以按场景切块复用。
    */
-  private drawPattern(ctx: CanvasRenderingContext2D, viewport: Viewport, config: RenderConfig) {
+  private drawPatternInRect(
+    ctx: CanvasRenderingContext2D,
+    viewport: Viewport,
+    config: RenderConfig,
+    scale: number,
+    rect: Bounds,
+  ) {
     const pattern = config.pattern
     if (!pattern || pattern === 'none') return
     const density = clamp(config.density || 20, 4, 200)
@@ -382,25 +490,23 @@ export class Renderer {
     if (step < 3) return
     const color = themeColor('#ced4da', config.theme)
     const strong = themeColor('#adb5bd', config.theme)
-    const originX = viewport.scrollX * viewport.zoom
-    const originY = viewport.scrollY * viewport.zoom
-    const firstX = ((originX % step) + step) % step
-    const firstY = ((originY % step) + step) % step
-    const cols = Math.ceil(this.width / step) + 1
-    const rows = Math.ceil(this.height / step) + 1
+    /** 1 设备像素对应的场景长度 */
+    const px = 1 / scale
+    /** 贴到设备像素中心，避免 1px 线发虚 */
+    const snap = (v: number) => (Math.round(v * scale) + 0.5) / scale
+    const x0 = Math.ceil(rect.minX / density)
+    const x1 = Math.floor(rect.maxX / density)
+    const y0 = Math.ceil(rect.minY / density)
+    const y1 = Math.floor(rect.maxY / density)
 
     ctx.save()
     if (pattern === 'dots') {
-      if (cols * rows > 60000) {
-        ctx.restore()
-        return
-      }
+      const size = (viewport.zoom < 0.6 ? 1.6 : 1) * px
       ctx.fillStyle = color
-      const size = viewport.zoom < 0.6 ? 1.6 : 1
-      for (let i = 0; i < cols; i++) {
-        const x = firstX + i * step
-        for (let j = 0; j < rows; j++) {
-          ctx.fillRect(x, firstY + j * step, size, size)
+      for (let i = x0; i <= x1; i++) {
+        const x = i * density - size / 2
+        for (let j = y0; j <= y1; j++) {
+          ctx.fillRect(x, j * density - size / 2, size, size)
         }
       }
       ctx.restore()
@@ -410,41 +516,37 @@ export class Renderer {
     if (pattern === 'grid-fine' || pattern === 'grid-bold') {
       const thinAlpha = pattern === 'grid-fine' ? 0.5 : 0.32
       const boldEvery = pattern === 'grid-bold' ? 5 : 0
-      const startIndexX = Math.round(-originX / step)
-      const startIndexY = Math.round(-originY / step)
-      ctx.lineWidth = 1
-      // 普通线
+      ctx.lineWidth = px
       ctx.globalAlpha = thinAlpha
       ctx.strokeStyle = color
       ctx.beginPath()
-      for (let i = 0; i < cols; i++) {
-        const x = Math.round(firstX + i * step) + 0.5
-        ctx.moveTo(x, 0)
-        ctx.lineTo(x, this.height)
+      for (let i = x0; i <= x1; i++) {
+        const x = snap(i * density)
+        ctx.moveTo(x, rect.minY)
+        ctx.lineTo(x, rect.maxY)
       }
-      for (let j = 0; j < rows; j++) {
-        const y = Math.round(firstY + j * step) + 0.5
-        ctx.moveTo(0, y)
-        ctx.lineTo(this.width, y)
+      for (let j = y0; j <= y1; j++) {
+        const y = snap(j * density)
+        ctx.moveTo(rect.minX, y)
+        ctx.lineTo(rect.maxX, y)
       }
       ctx.stroke()
-      // 每 5 格加粗
       if (boldEvery) {
         ctx.globalAlpha = 0.62
         ctx.strokeStyle = strong
-        ctx.lineWidth = 1.6
+        ctx.lineWidth = 1.6 * px
         ctx.beginPath()
-        for (let i = 0; i < cols; i++) {
-          if ((startIndexX + i) % boldEvery !== 0) continue
-          const x = Math.round(firstX + i * step) + 0.5
-          ctx.moveTo(x, 0)
-          ctx.lineTo(x, this.height)
+        for (let i = x0; i <= x1; i++) {
+          if (i % boldEvery !== 0) continue
+          const x = snap(i * density)
+          ctx.moveTo(x, rect.minY)
+          ctx.lineTo(x, rect.maxY)
         }
-        for (let j = 0; j < rows; j++) {
-          if ((startIndexY + j) % boldEvery !== 0) continue
-          const y = Math.round(firstY + j * step) + 0.5
-          ctx.moveTo(0, y)
-          ctx.lineTo(this.width, y)
+        for (let j = y0; j <= y1; j++) {
+          if (j % boldEvery !== 0) continue
+          const y = snap(j * density)
+          ctx.moveTo(rect.minX, y)
+          ctx.lineTo(rect.maxX, y)
         }
         ctx.stroke()
       }
@@ -453,57 +555,291 @@ export class Renderer {
     }
 
     if (pattern === 'ruled') {
-      ctx.lineWidth = 1
+      ctx.lineWidth = px
       ctx.strokeStyle = color
-      const startIndexY = Math.round(-originY / step)
-      ctx.beginPath()
-      for (let j = 0; j < rows; j++) {
-        const y = Math.round(firstY + j * step) + 0.5
-        ctx.moveTo(0, y)
-        ctx.lineTo(this.width, y)
-      }
       ctx.globalAlpha = 0.5
+      ctx.beginPath()
+      for (let j = y0; j <= y1; j++) {
+        const y = snap(j * density)
+        ctx.moveTo(rect.minX, y)
+        ctx.lineTo(rect.maxX, y)
+      }
       ctx.stroke()
-      // 每 5 行略重，像笔记本分组线
       ctx.globalAlpha = 0.7
       ctx.strokeStyle = strong
-      ctx.lineWidth = 1.4
+      ctx.lineWidth = 1.4 * px
       ctx.beginPath()
-      for (let j = 0; j < rows; j++) {
-        if ((startIndexY + j) % 5 !== 0) continue
-        const y = Math.round(firstY + j * step) + 0.5
-        ctx.moveTo(0, y)
-        ctx.lineTo(this.width, y)
+      for (let j = y0; j <= y1; j++) {
+        if (j % 5 !== 0) continue
+        const y = snap(j * density)
+        ctx.moveTo(rect.minX, y)
+        ctx.lineTo(rect.maxX, y)
       }
       ctx.stroke()
       ctx.restore()
       return
     }
 
-    // 等距网格：竖线 + 两条 ±30° 斜线
+    // 等距网格：竖线 + 两条 ±30° 斜线（同样锚在场景网格上）
     const sqrt3 = Math.sqrt(3)
-    const diagSpan = this.width / sqrt3
+    const span = rect.maxX - rect.minX
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(rect.minX, rect.minY, span, rect.maxY - rect.minY)
+    ctx.clip()
     ctx.strokeStyle = color
-    ctx.lineWidth = 1
+    ctx.lineWidth = px
     ctx.globalAlpha = 0.42
     ctx.beginPath()
-    for (let i = 0; i < cols; i++) {
-      const x = Math.round(firstX + i * step) + 0.5
-      ctx.moveTo(x, 0)
-      ctx.lineTo(x, this.height)
+    for (let i = x0; i <= x1; i++) {
+      const x = snap(i * density)
+      ctx.moveTo(x, rect.minY)
+      ctx.lineTo(x, rect.maxY)
     }
-    const offY1 = ((originY - originX / sqrt3) % step + step) % step
-    for (let b = offY1 - diagSpan - step; b < this.height + step; b += step) {
-      ctx.moveTo(0, b)
-      ctx.lineTo(this.width, b + diagSpan)
+    const k0 = Math.floor((rect.minY - rect.maxX / sqrt3) / density) - 1
+    const k1 = Math.ceil((rect.maxY - rect.minX / sqrt3) / density) + 1
+    for (let k = k0; k <= k1; k++) {
+      const c = k * density
+      ctx.moveTo(rect.minX, c + rect.minX / sqrt3)
+      ctx.lineTo(rect.maxX, c + rect.maxX / sqrt3)
     }
-    const offY2 = ((originY + originX / sqrt3) % step + step) % step
-    for (let b = offY2 - step; b < this.height + diagSpan + step; b += step) {
-      ctx.moveTo(0, b)
-      ctx.lineTo(this.width, b - diagSpan)
+    const m0 = Math.floor((rect.minY + rect.minX / sqrt3) / density) - 1
+    const m1 = Math.ceil((rect.maxY + rect.maxX / sqrt3) / density) + 1
+    for (let k = m0; k <= m1; k++) {
+      const c = k * density
+      ctx.moveTo(rect.minX, c - rect.minX / sqrt3)
+      ctx.lineTo(rect.maxX, c - rect.maxX / sqrt3)
     }
     ctx.stroke()
     ctx.restore()
+    ctx.restore()
+  }
+
+  /* -------------------------------- 静止层瓦片 ------------------------------ */
+
+  private tileScale(viewport: Viewport) {
+    return pickTileScale(viewport.zoom * this.dpr)
+  }
+
+  private getTile(tx: number, ty: number, scaleKey: string, sceneSize: number) {
+    return this.tiles.get(`${tx},${ty}@${sceneSize}`)?.get(scaleKey)
+  }
+
+  private setTile(tx: number, ty: number, scaleKey: string, sceneSize: number, tile: Tile) {
+    const key = `${tx},${ty}@${sceneSize}`
+    let perScale = this.tiles.get(key)
+    if (!perScale) {
+      perScale = new Map()
+      this.tiles.set(key, perScale)
+    }
+    if (!perScale.has(scaleKey)) this.tileTotal++
+    perScale.set(scaleKey, tile)
+  }
+
+  /** 同一块瓦片其它档位的旧图（缩放跨界时先贴它顶着，避免出现空洞） */
+  private fallbackTile(tx: number, ty: number, scaleKey: string, sceneSize: number) {
+    const perScale = this.tiles.get(`${tx},${ty}@${sceneSize}`)
+    if (!perScale) return null
+    let best: Tile | null = null
+    let bestScore = Infinity
+    const want = Number(scaleKey)
+    for (const [k, tile] of perScale) {
+      if (k === scaleKey) continue
+      const score = Math.abs(Math.log(Number(k) / want))
+      if (score < bestScore) {
+        bestScore = score
+        best = tile
+      }
+    }
+    return best
+  }
+
+  private pruneTiles(keep: Set<string>, scaleKey: string) {
+    if (this.tileTotal <= MAX_TILES) return
+    for (const [key, perScale] of this.tiles) {
+      if (keep.has(key)) continue
+      this.tileTotal -= perScale.size
+      this.tiles.delete(key)
+      if (this.tileTotal <= MAX_TILES) return
+    }
+    // 视口内的旧档位也超了：只留当前档位
+    for (const [key, perScale] of this.tiles) {
+      for (const k of [...perScale.keys()]) {
+        if (k === scaleKey) continue
+        perScale.delete(k)
+        this.tileTotal--
+      }
+      if (!perScale.size) this.tiles.delete(key)
+      if (this.tileTotal <= MAX_TILES) return
+    }
+  }
+
+  /** 把一块瓦片贴到静止层（恒等变换下按设备像素贴，避免二次缩放发虚） */
+  private blitTile(
+    ctx: CanvasRenderingContext2D,
+    tx: number,
+    ty: number,
+    tile: Tile,
+    sceneSize: number,
+    viewport: Viewport,
+  ) {
+    const padCss = (TILE_PAD / tile.scale) * viewport.zoom
+    const [sx, sy] = sceneToScreen(
+      tx * sceneSize,
+      ty * sceneSize,
+      viewport.scrollX,
+      viewport.scrollY,
+      viewport.zoom,
+    )
+    const sizeCss = sceneSize * viewport.zoom + padCss * 2
+    ctx.drawImage(
+      tile.canvas,
+      Math.round((sx - padCss) * this.dpr),
+      Math.round((sy - padCss) * this.dpr),
+      Math.round(sizeCss * this.dpr),
+      Math.round(sizeCss * this.dpr),
+    )
+  }
+
+  /** 重画一块瓦片（背景 + 图案 + 落在里面的元素），返回画了几个元素 */
+  private renderTile(
+    tile: Tile,
+    tx: number,
+    ty: number,
+    sceneSize: number,
+    scene: Scene,
+    viewport: Viewport,
+    config: RenderConfig,
+    animatedIds: Set<string>,
+    hiddenId: string | null,
+  ) {
+    const scale = tile.scale
+    const size = Math.ceil(sceneSize * scale) + TILE_PAD * 2
+    if (tile.canvas.width !== size || tile.canvas.height !== size) {
+      tile.canvas.width = size
+      tile.canvas.height = size
+    }
+    const ctx = tile.canvas.getContext('2d')!
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.fillStyle = config.background
+    ctx.fillRect(0, 0, size, size)
+    const minX = tx * sceneSize
+    const minY = ty * sceneSize
+    const rect: Bounds = { minX, minY, maxX: minX + sceneSize, maxY: minY + sceneSize }
+    ctx.setTransform(scale, 0, 0, scale, TILE_PAD - minX * scale, TILE_PAD - minY * scale)
+    this.drawPatternInRect(ctx, viewport, config, scale, rect)
+
+    const visible = scene.getElementsInBounds(rect)
+    let drawn = 0
+    const frames = new Map<string, PbElement>()
+    for (const el of visible) {
+      if (el.type === 'frame') frames.set(el.id, el)
+    }
+    for (const el of visible) {
+      if (el.type !== 'frame') continue
+      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
+      this.drawElementCached(ctx, el, scale, config)
+      drawn++
+    }
+    for (const el of visible) {
+      if (el.type === 'frame') continue
+      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
+      const frame = el.frameId ? frames.get(el.frameId) : undefined
+      if (frame) {
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(frame.x, frame.y, frame.width, frame.height)
+        ctx.clip()
+        this.drawElementCached(ctx, el, scale, config)
+        ctx.restore()
+      } else {
+        this.drawElementCached(ctx, el, scale, config)
+      }
+      drawn++
+    }
+    tile.dirty = false
+    return drawn
+  }
+
+  /**
+   * 把「元素变了」映射成「哪几块瓦片脏了」。
+   * - 变化元素：拿旧包围盒 ∪ 新包围盒覆盖到的所有瓦片
+   * - 进出动态层（拖拽中/隐藏）的元素：同上
+   * - 增删元素、场景版本变了却没有元素版本号变化（无法定位）：整体作废
+   */
+  private collectDirty(
+    scene: Scene,
+    animatedIds: Set<string>,
+    hiddenId: string | null,
+    sceneSize: number,
+    out: Set<string>,
+  ) {
+    const mark = (b: Bounds) => {
+      const x0 = Math.floor(b.minX / sceneSize)
+      const x1 = Math.floor(b.maxX / sceneSize)
+      const y0 = Math.floor(b.minY / sceneSize)
+      const y1 = Math.floor(b.maxY / sceneSize)
+      for (let tx = x0; tx <= x1; tx++) {
+        for (let ty = y0; ty <= y1; ty++) out.add(`${tx},${ty}@${sceneSize}`)
+      }
+    }
+
+    const els = scene.elements
+    let changed = false
+    // 元素数量变化：新增的标脏，删掉的按旧包围盒标脏
+    if (els.length !== this.seenVersion.size) {
+      const alive = new Set<string>()
+      for (const el of els) alive.add(el.id)
+      for (const [id, b] of this.seenBounds) {
+        if (alive.has(id)) continue
+        mark(b)
+        this.seenBounds.delete(id)
+        this.seenVersion.delete(id)
+      }
+      changed = true
+    }
+    for (const el of els) {
+      const prev = this.seenVersion.get(el.id)
+      if (prev === el.versionNonce) continue
+      this.seenVersion.set(el.id, el.versionNonce)
+      const b = getElementBounds(el)
+      const old = this.seenBounds.get(el.id)
+      if (old) mark(old)
+      mark(b)
+      if (old) {
+        old.minX = b.minX
+        old.minY = b.minY
+        old.maxX = b.maxX
+        old.maxY = b.maxY
+      } else {
+        this.seenBounds.set(el.id, b)
+      }
+      changed = true
+    }
+    // 进出动态层：静态层里要补上/去掉这个元素
+    if (animatedIds.size !== this.seenAnimated.size || hiddenId !== this.seenHidden) {
+      const touch = (id: string) => {
+        const el = scene.get(id)
+        if (!el) return
+        const b = this.seenBounds.get(id) ?? getElementBounds(el)
+        mark(b)
+      }
+      for (const id of this.seenAnimated) if (!animatedIds.has(id)) touch(id)
+      for (const id of animatedIds) if (!this.seenAnimated.has(id)) touch(id)
+      if (hiddenId !== this.seenHidden) {
+        if (hiddenId) touch(hiddenId)
+        if (this.seenHidden) touch(this.seenHidden)
+      }
+      this.seenAnimated = new Set(animatedIds)
+      this.seenHidden = hiddenId
+      changed = true
+    }
+    // 兜底：场景版本变了但没有任何元素版本号变化（改动路径没 bump nonce）→ 整体重画
+    if (!changed && scene.version !== this.seenSceneVersion) {
+      this.dropTiles()
+      this.needFullClear = true
+    }
+    this.seenSceneVersion = scene.version
   }
 
   /* -------------------------------- 静止层 -------------------------------- */
@@ -517,49 +853,100 @@ export class Renderer {
   ) {
     const t0 = performance.now()
     this.staticRenderCount++
-    const ctx = this.sctx
     this.setFiles(scene.files)
+    const ctx = this.sctx
+    const scale = this.tileScale(viewport)
+    const scaleKey = scale.toFixed(3)
+    const sceneSize = tileSceneSize(scale)
+    const vkey = `${viewport.scrollX.toFixed(2)}|${viewport.scrollY.toFixed(2)}|${viewport.zoom.toFixed(5)}|${this.width}|${this.height}|${this.dpr}`
+    // 瓦片边长变了（缩放跨 2 倍档）→ 坐标体系变了，旧瓦片无法当作 LOD 用
+    const gridChanged = sceneSize !== this.lastTileScene
+    const viewportChanged = vkey !== this.lastViewportKey || gridChanged
+    this.lastViewportKey = vkey
+    this.lastTileScene = sceneSize
+
+    const dirty = new Set<string>()
+    this.collectDirty(scene, animatedIds, hiddenId, sceneSize, dirty)
+
+    const view = this.viewSceneBounds(viewport)
+    const tx0 = Math.floor(view.minX / sceneSize)
+    const tx1 = Math.floor(view.maxX / sceneSize)
+    const ty0 = Math.floor(view.minY / sceneSize)
+    const ty1 = Math.floor(view.maxY / sceneSize)
+
     ctx.setTransform(1, 0, 0, 1, 0, 0)
-    ctx.clearRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
-    ctx.fillStyle = config.background
-    ctx.fillRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
-
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0)
-    this.drawPattern(ctx, viewport, config)
-
-    this.applySceneTransform(ctx, viewport)
-    const viewBounds = this.viewSceneBounds(viewport)
-    const visible = scene.getElementsInBounds(viewBounds)
-    let drawn = 0
-
-    // 先画 frame 外壳，再画普通元素（frame 内元素裁剪）
-    const frames = new Map<string, PbElement>()
-    for (const el of visible) {
-      if (el.type === 'frame') frames.set(el.id, el)
+    if (viewportChanged || this.needFullClear) {
+      ctx.clearRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
+      ctx.fillStyle = config.background
+      ctx.fillRect(0, 0, this.staticCanvas.width, this.staticCanvas.height)
+      this.needFullClear = false
     }
-    for (const el of visible) {
-      if (el.type !== 'frame') continue
-      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
-      this.drawElementCached(ctx, el, viewport, config)
-      drawn++
-    }
-    for (const el of visible) {
-      if (el.type === 'frame') continue
-      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
-      const frame = el.frameId ? frames.get(el.frameId) : undefined
-      if (frame) {
-        ctx.save()
-        ctx.beginPath()
-        ctx.rect(frame.x, frame.y, frame.width, frame.height)
-        ctx.clip()
-        this.drawElementCached(ctx, el, viewport, config)
-        ctx.restore()
-      } else {
-        this.drawElementCached(ctx, el, viewport, config)
+
+    const visibleCoords: string[] = []
+    const missing: string[] = []
+    for (let tx = tx0; tx <= tx1; tx++) {
+      for (let ty = ty0; ty <= ty1; ty++) {
+        const coordKey = `${tx},${ty}@${sceneSize}`
+        visibleCoords.push(coordKey)
+        const tile = this.getTile(tx, ty, scaleKey, sceneSize)
+        if (!tile || tile.dirty || dirty.has(coordKey)) {
+          missing.push(`${tx},${ty}`)
+        } else if (viewportChanged) {
+          this.blitTile(ctx, tx, ty, tile, sceneSize, viewport)
+        }
       }
-      drawn++
     }
-    this.lastStaticStats = { visible: visible.length, drawn, ms: performance.now() - t0 }
+
+    const budgetEnd = performance.now() + TILE_BUDGET_MS
+    let drawn = 0
+    let rendered = 0
+    let pending = false
+    for (const coord of missing) {
+      const comma = coord.indexOf(',')
+      const tx = Number(coord.slice(0, comma))
+      const ty = Number(coord.slice(comma + 1))
+      const existing = this.getTile(tx, ty, scaleKey, sceneSize)
+      const forced = !!existing && (existing.dirty || dirty.has(`${coord}@${sceneSize}`))
+      if (!forced && rendered > 0 && performance.now() > budgetEnd) {
+        // 预算用尽：用旧档位放大顶着，下一帧继续补
+        const fallback = this.fallbackTile(tx, ty, scaleKey, sceneSize)
+        if (fallback) this.blitTile(ctx, tx, ty, fallback, sceneSize, viewport)
+        pending = true
+        continue
+      }
+      let tile = existing
+      if (!tile) {
+        tile = { canvas: document.createElement('canvas'), scale, dirty: true }
+        this.setTile(tx, ty, scaleKey, sceneSize, tile)
+      }
+      if (tile.scale !== scale) {
+        tile.scale = scale
+        tile.dirty = true
+      }
+      drawn += this.renderTile(tile, tx, ty, sceneSize, scene, viewport, config, animatedIds, hiddenId)
+      rendered++
+      this.blitTile(ctx, tx, ty, tile, sceneSize, viewport)
+    }
+
+    if (!pending) {
+      // 当前档位已经铺满：其它档位的旧瓦片不再需要
+      this.pruneTiles(new Set(visibleCoords), scaleKey)
+      for (const [key, perScale] of this.tiles) {
+        if (!perScale.has(scaleKey)) continue
+        for (const k of [...perScale.keys()]) {
+          if (k === scaleKey) continue
+          perScale.delete(k)
+          this.tileTotal--
+        }
+        if (!perScale.size) this.tiles.delete(key)
+      }
+    }
+    this.pendingTiles = pending
+    this.lastStaticStats = {
+      visible: scene.getElementsInBounds(view).length,
+      drawn,
+      ms: performance.now() - t0,
+    }
   }
 
   /* -------------------------------- 动态层 -------------------------------- */
@@ -577,6 +964,7 @@ export class Renderer {
 
     this.renderInk(scene, viewport, config)
 
+    const scale = viewport.zoom * this.dpr
     if (animatedIds.size) {
       this.applySceneTransform(ctx, viewport)
       const animated: PbElement[] = []
@@ -594,10 +982,10 @@ export class Renderer {
           ctx.beginPath()
           ctx.rect(frame.x, frame.y, frame.width, frame.height)
           ctx.clip()
-          this.drawElementCached(ctx, el, viewport, config)
+          this.drawElementCached(ctx, el, scale, config)
           ctx.restore()
         } else {
-          this.drawElementCached(ctx, el, viewport, config)
+          this.drawElementCached(ctx, el, scale, config)
         }
       }
     }

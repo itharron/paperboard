@@ -64,6 +64,34 @@ function polylineDistance(pts: Point[], lx: number, ly: number): number {
 }
 
 /**
+ * 自由笔命中缓存：最大笔宽与抽稀后的点集只跟「几何 + 容差」有关，
+ * 命中判定不再每次遍历整条压感数组、也不再每次重跑 RDP。
+ */
+const freedrawCache = new WeakMap<
+  PbElement,
+  { key: string; maxWidth: number; points: Point[] }
+>()
+
+function freedrawHitData(el: PbElement, tol: number) {
+  const key = `${el.versionNonce}|${el.points.length}|${Math.round(tol * 4)}`
+  const cached = freedrawCache.get(el)
+  if (cached && cached.key === key) return cached
+  let maxWidth = el.strokeWidth
+  const pressures = el.pressures
+  if (pressures && pressures.length) {
+    for (let i = 0; i < pressures.length; i++) {
+      const w = (Number(pressures[i]) || 1) * el.strokeWidth
+      if (w > maxWidth) maxWidth = w
+    }
+  }
+  const points =
+    el.points.length > 60 ? simplifyPoints(el.points, Math.max(0.4, tol * 0.5)) : el.points
+  const entry = { key, maxWidth, points }
+  freedrawCache.set(el, entry)
+  return entry
+}
+
+/**
  * 单元素命中测试（场景坐标）。
  *
  * 规则（按用户要求的「像素级」精度）：
@@ -125,14 +153,10 @@ export function hitTestElement(el: PbElement, x: number, y: number, threshold: n
       return polylineDistance(pts, lx, ly) <= t
     }
     case 'freedraw': {
-      const pts = el.points
-      if (!pts.length) return false
-      const maxWidth = el.pressures?.length
-        ? Math.max(el.strokeWidth, ...el.pressures.map((p) => (Number(p) || 1) * el.strokeWidth))
-        : el.strokeWidth
-      const tol = threshold + maxWidth / 2
-      const simplified = pts.length > 60 ? simplifyPoints(pts, Math.max(0.4, tol * 0.5)) : pts
-      return polylineDistance(simplified, lx, ly) <= tol
+      if (!el.points.length) return false
+      // 一次命中只算一次缓存入口（最大笔宽 → 容差 → 抽稀点集）
+      const data = freedrawHitData(el, threshold)
+      return polylineDistance(data.points, lx, ly) <= threshold + data.maxWidth / 2
     }
     case 'text': {
       return lx >= -t && lx <= w + t && ly >= -t && ly <= h + t

@@ -1,4 +1,6 @@
 import { ElementIndex } from './index'
+import { hitTestElement } from './hitTest'
+import type { HitOptions } from './hitTest'
 import { boundsIntersect, getElementBounds } from './math'
 import type { BinaryFileData, Bounds, PbElement } from './types'
 
@@ -100,9 +102,42 @@ export class Scene {
 
   /** 视口裁剪：返回与矩形相交的元素（按 z 序） */
   getElementsInBounds(bounds: Bounds): PbElement[] {
-    const ids = new Set(this.index.query(bounds, this.elements))
-    if (ids.size === this.elements.length) return this.elements
-    return this.elements.filter((el) => ids.has(el.id))
+    const slots = this.index.query(bounds, this.elements)
+    const out: PbElement[] = new Array(slots.length)
+    for (let i = 0; i < slots.length; i++) out[i] = this.elements[slots[i]]
+    return out
+  }
+
+  /**
+   * 命中判定（走空间索引）：只对与指针附近相交的元素做精确判定，按 z 序从上层往下。
+   * 成本与文档规模基本无关，替代原来「全部元素线性遍历」。
+   */
+  hitTest(x: number, y: number, opts: HitOptions = {}): PbElement | null {
+    const threshold = opts.threshold ?? 10
+    // 框的标题栏与描边容差可能比阈值大，查询框留够余量
+    const r = Math.max(threshold, 8)
+    const slots = this.index.query({ minX: x - r, minY: y - r, maxX: x + r, maxY: y + r }, this.elements)
+    for (let i = slots.length - 1; i >= 0; i--) {
+      const el = this.elements[slots[i]]
+      if (el.isDeleted) continue
+      if (opts.excludeIds?.has(el.id)) continue
+      if (opts.skipFrames && el.type === 'frame') continue
+      if (hitTestElement(el, x, y, threshold)) return el
+    }
+    return null
+  }
+
+  /** 区域内所有可命中元素（橡皮用，同样只判候选） */
+  hitTestAll(x: number, y: number, threshold: number): PbElement[] {
+    const r = Math.max(threshold, 8)
+    const slots = this.index.query({ minX: x - r, minY: y - r, maxX: x + r, maxY: y + r }, this.elements)
+    const out: PbElement[] = []
+    for (const slot of slots) {
+      const el = this.elements[slot]
+      if (el.isDeleted || el.locked) continue
+      if (hitTestElement(el, x, y, threshold)) out.push(el)
+    }
+    return out
   }
 
   getBounds(): Bounds | null {
