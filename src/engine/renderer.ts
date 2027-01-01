@@ -1,7 +1,7 @@
 ﻿import { ACCENT_COLORS, elementCenter, sceneToScreen, themeColor, clamp } from './math'
 import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
 import type { SelectionFrame } from './handles'
-import { drawElementShape } from './shape'
+import { drawElementShape, freedrawOutline } from './shape'
 import type { BackgroundPattern, BinaryFileData, Bounds, PbElement, Point, Theme, Viewport } from './types'
 import type { Scene } from './scene'
 
@@ -9,6 +9,12 @@ const PAD = 12
 const CACHE_SCALES = [0.2, 0.3, 0.4, 0.5, 0.7, 1, 1.4, 2, 2.8, 4, 5.6, 8]
 const MAX_CACHE_ENTRIES = 2400
 const MAX_CANVAS_DIM = 4096
+/**
+ * 书写中每帧重描的尾部窗口点数。
+ * 窗口与已落下的墨迹重叠，接缝被后画的段盖住；成本只跟这个固定窗口有关，
+ * 与笔画总长无关（整条轮廓只在抬笔时算一次）。
+ */
+const INK_TAIL_POINTS = 24
 
 export interface RenderConfig {
   theme: Theme
@@ -80,19 +86,29 @@ function pickCacheScale(needed: number) {
 }
 
 /**
- * 双缓冲渲染：
+ * 三层缓冲渲染：
  * - 静止层：仅场景/视口变化时整层重绘（带元素级离屏缓存，重绘成本≈drawImage 次数）
+ * - 墨迹层：书写中的自由笔只把「新增的那一小段」描到这一层（成本与笔画总长无关）
  * - 动态层：每帧只清空自己，画拖拽中的元素与选择框等覆盖物
  */
 export class Renderer {
   container: HTMLElement
   staticCanvas: HTMLCanvasElement
+  inkCanvas: HTMLCanvasElement
   dynamicCanvas: HTMLCanvasElement
   private sctx: CanvasRenderingContext2D
+  private ictx: CanvasRenderingContext2D
   private dctx: CanvasRenderingContext2D
   dpr = 1
   width = 1
   height = 1
+
+  /** 正在书写（走墨迹层）的自由笔元素 id；此时静止层/动态层都不画它，也不碰离屏缓存 */
+  inkId: string | null = null
+  /** 笔尖预测点（场景坐标），只在书写期间生效 */
+  inkTip: Point | null = null
+  private inkDrawnTo = 0
+  private inkViewport = ''
 
   private cache = new Map<string, CacheEntry>()
   private images = new Map<string, HTMLImageElement>()
@@ -108,16 +124,19 @@ export class Renderer {
   constructor(container: HTMLElement) {
     this.container = container
     this.staticCanvas = document.createElement('canvas')
+    this.inkCanvas = document.createElement('canvas')
     this.dynamicCanvas = document.createElement('canvas')
-    for (const c of [this.staticCanvas, this.dynamicCanvas]) {
+    for (const c of [this.staticCanvas, this.inkCanvas, this.dynamicCanvas]) {
       c.style.position = 'absolute'
       c.style.inset = '0'
       c.style.display = 'block'
       c.style.touchAction = 'none'
     }
     container.appendChild(this.staticCanvas)
+    container.appendChild(this.inkCanvas)
     container.appendChild(this.dynamicCanvas)
     this.sctx = this.staticCanvas.getContext('2d')!
+    this.ictx = this.inkCanvas.getContext('2d')!
     this.dctx = this.dynamicCanvas.getContext('2d')!
     this.resize()
   }
@@ -136,7 +155,7 @@ export class Renderer {
     this.dpr = clamp(window.devicePixelRatio || 1, 1, 3)
     const w = Math.round(this.width * this.dpr)
     const h = Math.round(this.height * this.dpr)
-    for (const c of [this.staticCanvas, this.dynamicCanvas]) {
+    for (const c of [this.staticCanvas, this.inkCanvas, this.dynamicCanvas]) {
       if (c.width !== w || c.height !== h) {
         c.width = w
         c.height = h
@@ -145,6 +164,8 @@ export class Renderer {
       c.style.height = `${this.height}px`
     }
     this.cache.clear()
+    // 画布尺寸变了要整条重描墨迹（正常书写期间不会发生）
+    this.inkViewport = ''
   }
 
   clearCache() {
@@ -177,6 +198,93 @@ export class Renderer {
   private applySceneTransform(ctx: CanvasRenderingContext2D, viewport: Viewport) {
     const z = viewport.zoom * this.dpr
     ctx.setTransform(z, 0, 0, z, viewport.scrollX * z, viewport.scrollY * z)
+  }
+
+  /* -------------------------------- 墨迹层 -------------------------------- */
+
+  /** 开始一条书写中的自由笔：清空墨迹层，后续每帧只往上面描新增段 */
+  beginInk(id: string) {
+    this.inkId = id
+    this.inkTip = null
+    this.inkDrawnTo = 0
+    this.inkViewport = ''
+    this.clearInkCanvas()
+  }
+
+  /** 抬笔：清空墨迹层（最终笔迹由静止层一次性定型） */
+  endInk() {
+    this.inkId = null
+    this.inkTip = null
+    this.inkDrawnTo = 0
+    this.inkViewport = ''
+    this.clearInkCanvas()
+    this.inkCanvas.style.opacity = '1'
+  }
+
+  private clearInkCanvas() {
+    this.ictx.setTransform(1, 0, 0, 1, 0, 0)
+    this.ictx.clearRect(0, 0, this.inkCanvas.width, this.inkCanvas.height)
+  }
+
+  /**
+   * 书写中的增量描绘：只重描笔画尾部 INK_TAIL_POINTS 个点。
+   * - 段与段重叠，不依赖像素级描边拼接，所以看不出接缝
+   * - 不透明上色 + 图层整体透明，重叠处不会叠深
+   * - 每帧成本只跟这个固定窗口有关，跟笔画已经多长无关
+   */
+  private renderInk(scene: Scene, viewport: Viewport, config: RenderConfig) {
+    const id = this.inkId
+    if (!id) return
+    const el = scene.get(id)
+    if (!el || el.type !== 'freedraw') return
+    const ctx = this.ictx
+    const key = `${viewport.scrollX}|${viewport.scrollY}|${viewport.zoom}|${this.dpr}`
+    if (key !== this.inkViewport) {
+      this.inkViewport = key
+      this.inkDrawnTo = 0
+      this.clearInkCanvas()
+    }
+    const total = el.points.length
+    // 没有新采样点、视口也没变：这一帧不用重描（停笔时不会反复刷同一段）
+    if (total === this.inkDrawnTo && !this.inkTip) return
+    this.inkDrawnTo = total
+    ctx.save()
+    this.applySceneTransform(ctx, viewport)
+    const frame = el.frameId ? scene.get(el.frameId) : undefined
+    if (frame) {
+      ctx.beginPath()
+      ctx.rect(frame.x, frame.y, frame.width, frame.height)
+      ctx.clip()
+    }
+    // 元素点是局部坐标（原点 = 元素左上角），要跟着元素一起平移
+    ctx.translate(el.x, el.y)
+    this.inkCanvas.style.opacity = String(clamp(el.opacity / 100, 0, 1))
+    const color = themeColor(el.strokeColor, config.theme)
+    if (total >= 2) {
+      // 只算窗口内这几点的笔宽（freedrawWidths 会把整条压力数组都 map 一遍 → 又变回 O(n)）
+      const pressures = el.pressures
+      const usePressure = !!pressures && pressures.length === total
+      const from = Math.max(0, total - INK_TAIL_POINTS)
+      const pts: Point[] = []
+      const ws: number[] = []
+      for (let i = from; i < total; i++) {
+        pts.push(el.points[i])
+        ws.push((usePressure ? clamp(Number(pressures![i]) || 1, 0.05, 4) : 1) * el.strokeWidth)
+      }
+      // 笔尖预测：把末端按当前速度外推一点点，抵消「输入→出像」的一帧延迟
+      if (this.inkTip) {
+        pts.push([this.inkTip[0] - el.x, this.inkTip[1] - el.y])
+        ws.push(ws[ws.length - 1])
+      }
+      const poly = freedrawOutline(pts, ws)
+      ctx.fillStyle = color
+      ctx.beginPath()
+      ctx.moveTo(poly[0][0], poly[0][1])
+      for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1])
+      ctx.closePath()
+      ctx.fill()
+    }
+    ctx.restore()
   }
 
   /* ------------------------------- 元素离屏缓存 ------------------------------ */
@@ -410,13 +518,13 @@ export class Renderer {
     }
     for (const el of visible) {
       if (el.type !== 'frame') continue
-      if (animatedIds.has(el.id) || el.id === hiddenId) continue
+      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
       this.drawElementCached(ctx, el, viewport, config)
       drawn++
     }
     for (const el of visible) {
       if (el.type === 'frame') continue
-      if (animatedIds.has(el.id) || el.id === hiddenId) continue
+      if (animatedIds.has(el.id) || el.id === hiddenId || el.id === this.inkId) continue
       const frame = el.frameId ? frames.get(el.frameId) : undefined
       if (frame) {
         ctx.save()
@@ -446,6 +554,8 @@ export class Renderer {
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, this.dynamicCanvas.width, this.dynamicCanvas.height)
 
+    this.renderInk(scene, viewport, config)
+
     if (animatedIds.size) {
       this.applySceneTransform(ctx, viewport)
       const animated: PbElement[] = []
@@ -456,7 +566,7 @@ export class Renderer {
       // 保持 z 序
       animated.sort((a, b) => scene.elements.indexOf(a) - scene.elements.indexOf(b))
       for (const el of animated) {
-        if (el.id === overlay.editingTextId) continue
+        if (el.id === overlay.editingTextId || el.id === this.inkId) continue
         const frame = el.frameId ? scene.get(el.frameId) : undefined
         if (frame) {
           ctx.save()

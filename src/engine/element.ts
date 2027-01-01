@@ -155,6 +155,42 @@ export function appendLinearPoint(el: PbElement, scenePoint: Point) {
   normalizeLinearElement(el)
 }
 
+/**
+ * 自由笔增量追加采样点：包围盒只做 O(1) 更新。
+ * 只有往左/上越界时才整体平移一次（一次往返才发生一次），往右/下只更新宽高，
+ * 所以单点成本与笔画已经多长无关（normalizeLinearElement 每个点都全量扫一遍会退化成 O(n²)）。
+ */
+export function appendFreedrawPoint(el: PbElement, scenePoint: Point, pressure: number) {
+  const pts = el.points
+  const n = pts.length
+  if (!n) {
+    el.points = [[0, 0]]
+    el.pressures = [pressure]
+    return
+  }
+  let lx = scenePoint[0] - el.x
+  let ly = scenePoint[1] - el.y
+  if (lx < 0 || ly < 0) {
+    const dx = lx < 0 ? lx : 0
+    const dy = ly < 0 ? ly : 0
+    el.x += dx
+    el.y += dy
+    for (const p of pts) {
+      p[0] -= dx
+      p[1] -= dy
+    }
+    el.width -= dx
+    el.height -= dy
+    lx -= dx
+    ly -= dy
+  }
+  pts.push([lx, ly])
+  if (!el.pressures || el.pressures.length !== n) el.pressures = new Array(n).fill(1)
+  el.pressures.push(pressure)
+  if (lx > el.width) el.width = lx
+  if (ly > el.height) el.height = ly
+}
+
 /** 元素 x/y 始终等于局部点包围盒的左上角 */
 export function normalizeLinearElement(el: PbElement) {
   if (!el.points.length) {

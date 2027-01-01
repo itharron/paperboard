@@ -1,5 +1,6 @@
 import {
   DEFAULT_STYLE,
+  appendFreedrawPoint,
   appendLinearPoint,
   applyTextLayout,
   duplicateElement,
@@ -233,6 +234,10 @@ function parseHexColor(color: string): [number, number, number] {
 const HIT_TOLERANCE_PX = 1.8
 /** 吸附高亮的淡出时长 */
 const SNAP_FLASH_MS = 120
+/** 起笔/收笔渐细比例：起笔三点在采样时写入，收笔三点在抬笔时套同一条曲线 */
+const PEN_TAPER = [0.45, 0.7, 0.9]
+/** 笔尖预测外推时长（毫秒）：只为补偿「输入→出像」的一帧延迟，位移另有三像素上限 */
+const PEN_PREDICT_MS = 8
 
 export class Board {
   container: HTMLElement
@@ -262,6 +267,8 @@ export class Board {
   private rawSnapLines: SnapLine[] = []
   /** 自由笔速度/方向状态 */
   private penState: { lastT: number; lastSpeed: number; lastP: number; lastAngle: number } | null = null
+  /** 本次书写是否已经吃到 pointerrawupdate 原始采样（吃到就不再重复处理合并后的 pointermove） */
+  private rawSampleSeen = false
 
   editingTextId: string | null = null
   private editingFixedWidth = false
@@ -1536,6 +1543,7 @@ export class Board {
     const c = this.container
     c.addEventListener('pointerdown', this.onPointerDown)
     c.addEventListener('pointermove', this.onPointerMove)
+    c.addEventListener('pointerrawupdate' as keyof HTMLElementEventMap, this.onPointerRaw as EventListener)
     c.addEventListener('pointerup', this.onPointerUp)
     c.addEventListener('pointercancel', this.onPointerUp)
     c.addEventListener('wheel', this.onWheel, { passive: false })
@@ -1550,6 +1558,7 @@ export class Board {
     const c = this.container
     c.removeEventListener('pointerdown', this.onPointerDown)
     c.removeEventListener('pointermove', this.onPointerMove)
+    c.removeEventListener('pointerrawupdate' as keyof HTMLElementEventMap, this.onPointerRaw as EventListener)
     c.removeEventListener('pointerup', this.onPointerUp)
     c.removeEventListener('pointercancel', this.onPointerUp)
     c.removeEventListener('wheel', this.onWheel)
@@ -1816,15 +1825,18 @@ export class Board {
     const el = newFreedrawElement({ ...this.style }, [sceneX, sceneY])
     const real = this.realPressure(e)
     const startP = real ?? 0.7
-    el.pressures = [1]
+    el.pressures = [this.prefs.penStrength > 0 ? PEN_TAPER[0] : 1]
     el.simulatePressure = real == null
     this.penState = { lastT: performance.now(), lastSpeed: 0, lastP: startP, lastAngle: NaN }
+    this.rawSampleSeen = false
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style: { ...this.style } }
     this.selectionRevealed = false
     this.animatedIds = new Set([el.id])
     this.beginIx('自由绘制', [el.id])
     this.scene.add(el)
     this.setSelection([el.id])
+    // 书写期走墨迹层：不建离屏缓存、不重算整条轮廓
+    this.renderer.beginInk(el.id)
     this.requestStaticRender()
   }
 
@@ -2064,6 +2076,66 @@ export class Board {
     this.requestStaticRender()
   }
 
+  /**
+   * 原始指针采样（书写期）：一帧里设备上报的几个点全都在 getCoalescedEvents 里，
+   * 按原始顺序逐个吃进来，中间点一个都不丢；吃到原始点后同一帧的 pointermove 只是
+   * 它们的合并结果，不再重复处理。
+   */
+  private onPointerRaw = (e: PointerEvent) => {
+    const ix = this.interaction
+    if (!ix || ix.kind !== 'create' || ix.element.type !== 'freedraw') return
+    this.rawSampleSeen = true
+    const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : []
+    const samples = coalesced && coalesced.length ? coalesced : [e]
+    for (const sample of samples) this.appendFreedrawSample(ix, sample)
+  }
+
+  /**
+   * 单个原始采样点 → 笔迹。距离门槛压到 0.35 屏幕像素（原来 2px 会把慢速书写的点整段吞掉），
+   * 笔宽/速度用采样点自己的时间戳算，合并点的时间分布是真实的。
+   */
+  private appendFreedrawSample(ix: Extract<Interaction, { kind: 'create' }>, e: PointerEvent) {
+    const el = ix.element
+    const [sx, sy] = this.screenFromEvent(e)
+    const [sceneX, sceneY] = this.toScene(sx, sy)
+    this.pointerScreen = [sx, sy]
+    this.lastPointerScene = [sceneX, sceneY]
+    const pts = el.points
+    const last = pts[pts.length - 1]
+    const dx = sceneX - (el.x + last[0])
+    const dy = sceneY - (el.y + last[1])
+    const sceneDist = Math.hypot(dx, dy)
+    const isRaw = e.type === 'pointerrawupdate'
+    if (sceneDist * this.viewport.zoom < (isRaw ? 0.35 : 1)) return
+    const stamp = Number.isFinite(e.timeStamp) ? e.timeStamp : performance.now()
+    const state = this.penState ?? { lastT: stamp - 16, lastSpeed: 0, lastP: 0.7, lastAngle: Number.NaN }
+    const dt = Math.max(0.5, stamp - state.lastT)
+    const angle = Math.atan2(dy, dx)
+    const { factor, p } = this.penFactor(sceneDist, dt, this.realPressure(e), state.lastP, angle)
+    // 起笔渐细：直接写进 pressures，墨迹层与最终静止层用的是同一批宽度，抬笔前后不会跳变
+    const tapered = this.prefs.penStrength > 0 && pts.length < PEN_TAPER.length ? factor * PEN_TAPER[pts.length] : factor
+    appendFreedrawPoint(el, [sceneX, sceneY], tapered)
+    this.penState = { lastT: stamp, lastSpeed: sceneDist / dt, lastP: p, lastAngle: angle }
+    this.renderer.inkTip = this.predictTip(sceneDist * this.viewport.zoom, dt, angle)
+    el.versionNonce = newVersionNonce()
+    this.scene.touch()
+    this.requestRender()
+  }
+
+  /**
+   * 轻量笔尖预测：按最近一段的速度把笔尖往外推一点点（≤3 屏幕像素）。
+   * 快速移动时下一帧的真实墨迹会盖过预测点，不会留下尖刺；只有停笔瞬间会多出极短一截，
+   * 抬笔定型时自然消失。作用只是把感知延迟补回来一帧。
+   */
+  private predictTip(screenDist: number, dt: number, angle: number): Point | null {
+    const speed = screenDist / dt // 屏幕像素 / 毫秒
+    if (!(speed > 0.3)) return null
+    const lead = Math.min(speed * PEN_PREDICT_MS, 3) / this.viewport.zoom
+    if (lead < 0.2) return null
+    const [x, y] = this.lastPointerScene
+    return [x + Math.cos(angle) * lead, y + Math.sin(angle) * lead]
+  }
+
   private onPointerMove = (e: PointerEvent) => {
     const [sx, sy] = this.screenFromEvent(e)
     const [sceneX, sceneY] = this.toScene(sx, sy)
@@ -2124,7 +2196,12 @@ export class Board {
         break
       }
       case 'create': {
-        this.updateCreate(ix, sceneX, sceneY, e.shiftKey, e.altKey, e)
+        // 自由笔：原始点已经覆盖这一帧的移动，pointermove 不再重复追加
+        if (ix.element.type === 'freedraw') {
+          if (!this.rawSampleSeen) this.appendFreedrawSample(ix, e)
+          break
+        }
+        this.updateCreate(ix, sceneX, sceneY, e.shiftKey, e.altKey)
         break
       }
       case 'marquee': {
@@ -2395,15 +2472,13 @@ export class Board {
     return { factor: 1 + (base - 1) * strength, p, angle }
   }
 
-  /** 起笔 / 收笔渐细（笔锋强度为 0 时保持等宽） */
+  /** 收笔渐细（起笔那三点在采样时已按同一条曲线写入，抬笔前后不会跳变） */
   private taperFreedraw(el: PbElement) {
     if (this.prefs.penStrength <= 0) return
     const p = el.pressures
     if (!p || p.length !== el.points.length || p.length < 4) return
-    const taper = [0.45, 0.7, 0.9]
-    for (let i = 0; i < 3; i++) {
-      p[i] *= taper[i]
-      p[p.length - 1 - i] *= taper[i]
+    for (let i = 0; i < PEN_TAPER.length; i++) {
+      p[p.length - 1 - i] *= PEN_TAPER[i]
     }
   }
 
@@ -2413,36 +2488,9 @@ export class Board {
     sceneY: number,
     keepRatio: boolean,
     fromCenter: boolean,
-    e: PointerEvent,
   ) {
     const el = ix.element
     const type = el.type
-    if (type === 'freedraw') {
-      const last = el.points[el.points.length - 1]
-      const lastAbs: Point = [el.x + last[0], el.y + last[1]]
-      const dist = Math.hypot(sceneX - lastAbs[0], sceneY - lastAbs[1]) * this.viewport.zoom
-      if (dist < 2) return
-      const now = performance.now()
-      const state = this.penState ?? { lastT: now - 16, lastSpeed: 0, lastP: 0.7, lastAngle: Number.NaN }
-      const dt = Math.max(1, now - state.lastT)
-      const real = this.realPressure(e)
-      const angle = Math.atan2(sceneY - lastAbs[1], sceneX - lastAbs[0])
-      const sceneDist = Math.hypot(sceneX - lastAbs[0], sceneY - lastAbs[1])
-      const { factor, p } = this.penFactor(sceneDist, dt, real, state.lastP, angle)
-      const beforeCount = el.points.length
-      appendLinearPoint(el, [sceneX, sceneY])
-      if (el.points.length > beforeCount) {
-        if (!el.pressures || el.pressures.length !== beforeCount) {
-          el.pressures = new Array(beforeCount).fill(1)
-        }
-        el.pressures.push(factor)
-      }
-      this.penState = { lastT: now, lastSpeed: sceneDist / dt, lastP: p, lastAngle: angle }
-      el.versionNonce = newVersionNonce()
-      this.scene.touch()
-      this.requestRender()
-      return
-    }
     if (type === 'line' || type === 'arrow') {
       let tx = sceneX
       let ty = sceneY
@@ -2598,11 +2646,13 @@ export class Board {
     const linear = el.type === 'line' || el.type === 'arrow'
 
     if (!exists) {
+      this.renderer.endInk()
       this.animatedIds.clear()
       return
     }
 
     if (tiny) {
+      this.renderer.endInk()
       this.scene.remove([el.id])
       this.selection.delete(el.id)
       this.animatedIds.delete(el.id)
@@ -2626,7 +2676,12 @@ export class Board {
       this.bindArrowEnds(el)
     }
 
-    if (el.type === 'freedraw') this.taperFreedraw(el)
+    if (el.type === 'freedraw') {
+      // 抬笔：清掉墨迹层，整条轮廓一次性算出来冻结进静止层（同一帧完成，不会闪）
+      this.renderer.endInk()
+      this.taperFreedraw(el)
+      el.versionNonce = newVersionNonce()
+    }
     // 新建元素落在哪个框里就归属哪个框
     this.syncFrameMembership([el.id])
     this.commitIx()
@@ -3047,6 +3102,11 @@ export class Board {
           return
         }
         if (this.interaction) {
+          // 书写中被 Esc 打断：墨迹层收掉，已落下的部分照样冻结进静止层
+          this.renderer.endInk()
+          if (this.interaction.kind === 'create' && this.interaction.element.type === 'freedraw') {
+            this.taperFreedraw(this.interaction.element)
+          }
           this.interaction = null
           this.animatedIds.clear()
           this.requestStaticRender()
