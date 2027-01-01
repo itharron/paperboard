@@ -58,6 +58,12 @@ export interface Preferences {
   snap: SnapPreferences
   /** 笔锋强度 0–100 */
   penStrength: number
+  /** 毛笔笔宽（场景单位，2–64） */
+  brushWidth: number
+  /** 荧光笔笔宽（场景单位，4–64） */
+  markerWidth: number
+  /** 荧光笔整层不透明度档位（0.05–0.9） */
+  markerAlpha: number
   /** 属性面板是否展开（折叠状态跨会话保留） */
   showStylePanel: boolean
   /** 橡皮尺寸（屏幕像素，4–64） */
@@ -189,6 +195,9 @@ export const DEFAULT_PREFS: Preferences = {
     guide: 'off',
   },
   penStrength: 55,
+  brushWidth: 14,
+  markerWidth: 20,
+  markerAlpha: 0.3,
   showStylePanel: true,
   eraserSize: 12,
   stickyTool: true,
@@ -277,6 +286,9 @@ export function normalizePreferences(raw: unknown): Preferences {
       guide: oneOf(snap.guide, ['off', 'short', 'full'] as const, base.snap.guide),
     },
     penStrength: Math.round(clampNum(obj.penStrength, 0, 100, base.penStrength)),
+    brushWidth: Math.round(clampNum(obj.brushWidth, 2, 64, base.brushWidth)),
+    markerWidth: Math.round(clampNum(obj.markerWidth, 4, 64, base.markerWidth)),
+    markerAlpha: clampNum(obj.markerAlpha, 0.05, 0.9, base.markerAlpha),
     showStylePanel: typeof obj.showStylePanel === 'boolean' ? obj.showStylePanel : base.showStylePanel,
     eraserSize: Math.round(clampNum(obj.eraserSize, 4, 64, base.eraserSize)),
     stickyTool: typeof obj.stickyTool === 'boolean' ? obj.stickyTool : base.stickyTool,

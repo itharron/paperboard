@@ -91,6 +91,17 @@ export interface PbElement {
 
   /** 自由笔每点的笔宽系数（1 = strokeWidth），与 points 等长；为空时按等宽绘制 */
   pressures?: number[]
+  /**
+   * 笔迹种类（缺省 pen，兼容旧文件）：
+   * - 'pen'：普通自由笔（速度模拟笔锋）
+   * - 'brush'：毛笔（pressures 存的是速度/曲率双通道的笔宽包络，绘制时再展开毫毛束）
+   * - 'marker'：荧光笔（等宽 + 整层 alpha，自重叠不叠色）
+   */
+  strokeKind?: 'pen' | 'brush' | 'marker'
+  /** 毛笔的虚拟毫毛数（8–24）；缺失时按 seed 推导，保证同一笔每次画得一样 */
+  brushHairs?: number
+  /** 荧光笔整层不透明度（0–1）；缺失时按默认档位 */
+  markerAlpha?: number
   /** 笔宽是否由「速度 + 方向」模拟（鼠标等无压感设备） */
   simulatePressure?: boolean
   /**

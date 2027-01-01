@@ -284,6 +284,59 @@ select {
   margin: 4px 2px;
 }
 
+/* 更多工具浮层：以按钮位置为准 fixed 定位（由组件算坐标），不会把工具条撑高，也不会挤出视口 */
+.more-pop {
+  position: fixed;
+  min-width: 168px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 60;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.more-pop-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.more-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.more-item .label {
+  flex: 1;
+}
+
+.more-item:hover,
+.more-item.is-cursor {
+  background: var(--hover);
+}
+
+.more-item.is-active {
+  background: var(--active);
+  color: var(--accent);
+}
+
+.more-btn.is-active .badge {
+  color: var(--accent);
+  opacity: 0.95;
+}
+
 /* 主菜单下拉：面板本身必须能接住指针（.topbar 是 pointer-events:none） */
 .menu-pop {
   display: flex;

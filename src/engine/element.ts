@@ -118,7 +118,11 @@ export function newLinearElement(type: 'line' | 'arrow', style: ElementStyle, st
   return el
 }
 
-export function newFreedrawElement(style: ElementStyle, start: Point): PbElement {
+export function newFreedrawElement(
+  style: ElementStyle,
+  start: Point,
+  kind: 'pen' | 'brush' | 'marker' = 'pen',
+): PbElement {
   const el = baseElement('freedraw', style, start[0], start[1])
   el.points = [[0, 0]]
   el.pressures = [1]
@@ -126,6 +130,7 @@ export function newFreedrawElement(style: ElementStyle, start: Point): PbElement
   el.fillStyle = 'solid'
   el.backgroundColor = 'transparent'
   el.roundness = null
+  if (kind !== 'pen') el.strokeKind = kind
   return el
 }
 
@@ -318,6 +323,9 @@ export function normalizeElement(raw: Partial<PbElement>): PbElement {
       : undefined,
     simulatePressure: !!raw.simulatePressure,
     pressureMode: raw.pressureMode === 'device' ? 'device' : undefined,
+    strokeKind: raw.strokeKind === 'brush' || raw.strokeKind === 'marker' ? raw.strokeKind : undefined,
+    brushHairs: Number.isFinite(raw.brushHairs) ? Number(raw.brushHairs) : undefined,
+    markerAlpha: Number.isFinite(raw.markerAlpha) ? Number(raw.markerAlpha) : undefined,
     startArrowhead: raw.startArrowhead ?? null,
     endArrowhead: raw.endArrowhead ?? null,
     frameId: raw.frameId ?? null,

@@ -1,7 +1,7 @@
 ﻿import { ACCENT_COLORS, elementCenter, sceneToScreen, themeColor, clamp } from './math'
 import { getHandleScreenPositions, HANDLE_SIZE } from './handles'
 import type { SelectionFrame } from './handles'
-import { drawElementShape, freedrawOutline } from './shape'
+import { drawElementShape, paintFreedraw } from './shape'
 import type { BackgroundPattern, BinaryFileData, Bounds, PbElement, Point, Theme, Viewport } from './types'
 import type { Scene } from './scene'
 
@@ -108,6 +108,8 @@ export class Renderer {
   /** 笔尖预测点（场景坐标），只在书写期间生效 */
   inkTip: Point | null = null
   private inkDrawnTo = 0
+  /** 上次描绘时的元素原点（往左上追加点会整体平移元素，需整条重描） */
+  private inkOrigin: [number, number] = [0, 0]
   private inkViewport = ''
 
   private cache = new Map<string, CacheEntry>()
@@ -207,6 +209,7 @@ export class Renderer {
     this.inkId = id
     this.inkTip = null
     this.inkDrawnTo = 0
+    this.inkOrigin = [0, 0]
     this.inkViewport = ''
     this.clearInkCanvas()
   }
@@ -216,6 +219,7 @@ export class Renderer {
     this.inkId = null
     this.inkTip = null
     this.inkDrawnTo = 0
+    this.inkOrigin = [0, 0]
     this.inkViewport = ''
     this.clearInkCanvas()
     this.inkCanvas.style.opacity = '1'
@@ -227,10 +231,16 @@ export class Renderer {
   }
 
   /**
-   * 书写中的增量描绘：只重描笔画尾部 INK_TAIL_POINTS 个点。
-   * - 段与段重叠，不依赖像素级描边拼接，所以看不出接缝
+   * 书写中的增量描绘：重描区间 = [上次已绘制索引 - INK_TAIL_POINTS, 当前点数)。
+   *
+   * 下界必须取「上次已经画到的索引」而不是「当前点数 - 固定窗口」：高速运笔时
+   * 单帧可能新增几十个采样点，固定窗口会把窗口之前那段新点整段漏掉——既不在
+   * 静止层（书写中的元素被排除）也没被墨迹层重描，于是出现空洞，抬笔后又补齐。
+   * 现在每帧都和上次画到的地方重叠 INK_TAIL_POINTS 个点，接缝被后画的段盖住，
+   * 且已画出的部分绝不回退；成本仍是「重叠段 + 本帧新增」。
+   *
    * - 不透明上色 + 图层整体透明，重叠处不会叠深
-   * - 每帧成本只跟这个固定窗口有关，跟笔画已经多长无关
+   * - 元素原点变化（往左上追加点会整体平移）时整条重描，避免已画墨迹错位
    */
   private renderInk(scene: Scene, viewport: Viewport, config: RenderConfig) {
     const id = this.inkId
@@ -244,9 +254,16 @@ export class Renderer {
       this.inkDrawnTo = 0
       this.clearInkCanvas()
     }
+    // 追加点使元素左上角平移过：墨迹层里已有像素还在旧位置，整条重描一次
+    if (el.x !== this.inkOrigin[0] || el.y !== this.inkOrigin[1]) {
+      this.inkOrigin = [el.x, el.y]
+      this.inkDrawnTo = 0
+      this.clearInkCanvas()
+    }
     const total = el.points.length
     // 没有新采样点、视口也没变：这一帧不用重描（停笔时不会反复刷同一段）
     if (total === this.inkDrawnTo && !this.inkTip) return
+    const from = Math.max(0, this.inkDrawnTo - INK_TAIL_POINTS)
     this.inkDrawnTo = total
     ctx.save()
     this.applySceneTransform(ctx, viewport)
@@ -258,13 +275,15 @@ export class Renderer {
     }
     // 元素点是局部坐标（原点 = 元素左上角），要跟着元素一起平移
     ctx.translate(el.x, el.y)
-    this.inkCanvas.style.opacity = String(clamp(el.opacity / 100, 0, 1))
+    // 荧光笔：墨迹层整层一次 alpha 合成（层内不透明，自重叠不叠色）
+    const layerAlpha =
+      (el.strokeKind === 'marker' ? clamp(el.markerAlpha ?? 0.3, 0, 1) : 1) * clamp(el.opacity / 100, 0, 1)
+    this.inkCanvas.style.opacity = String(layerAlpha)
     const color = themeColor(el.strokeColor, config.theme)
     if (total >= 2) {
-      // 只算窗口内这几点的笔宽（freedrawWidths 会把整条压力数组都 map 一遍 → 又变回 O(n)）
+      // 只算这一帧要重描区间内的笔宽（freedrawWidths 会把整条压力数组都 map 一遍 → 又变回 O(n)）
       const pressures = el.pressures
       const usePressure = !!pressures && pressures.length === total
-      const from = Math.max(0, total - INK_TAIL_POINTS)
       const pts: Point[] = []
       const ws: number[] = []
       for (let i = from; i < total; i++) {
@@ -276,18 +295,17 @@ export class Renderer {
         pts.push([this.inkTip[0] - el.x, this.inkTip[1] - el.y])
         ws.push(ws[ws.length - 1])
       }
-      const poly = freedrawOutline(pts, ws)
-      ctx.fillStyle = color
-      ctx.beginPath()
-      ctx.moveTo(poly[0][0], poly[0][1])
-      for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1])
-      ctx.closePath()
-      ctx.fill()
+      paintFreedraw(ctx, el, pts, ws, color, { scale: viewport.zoom * this.dpr })
     }
     ctx.restore()
   }
 
   /* ------------------------------- 元素离屏缓存 ------------------------------ */
+
+  /** 元素位图的外扩量：毛笔 / 荧光笔的笔宽可能远大于描边宽度，不能被 12px 的内边距裁掉 */
+  private padFor(el: PbElement) {
+    return el.type === 'freedraw' ? PAD + el.strokeWidth / 2 : PAD
+  }
 
   private getCacheEntry(el: PbElement, zoom: number, theme: Theme, bgKey: string): HTMLCanvasElement | null {
     const scale = this.effectiveScale(el, zoom * this.dpr)
@@ -301,13 +319,14 @@ export class Renderer {
       if (!img || !img.complete || img.naturalWidth === 0) return null
     }
 
-    const w = Math.max(el.width, 1) + PAD * 2
-    const h = Math.max(el.height, 1) + PAD * 2
+    const pad = this.padFor(el)
+    const w = Math.max(el.width, 1) + pad * 2
+    const h = Math.max(el.height, 1) + pad * 2
     const canvas = document.createElement('canvas')
     canvas.width = Math.max(1, Math.ceil(w * scale))
     canvas.height = Math.max(1, Math.ceil(h * scale))
     const ctx = canvas.getContext('2d')!
-    ctx.setTransform(scale, 0, 0, scale, PAD * scale, PAD * scale)
+    ctx.setTransform(scale, 0, 0, scale, pad * scale, pad * scale)
     drawElementShape(
       { canvas, ctx, theme, scale, getImage: this.getImage },
       el,
@@ -318,8 +337,9 @@ export class Renderer {
   }
 
   private effectiveScale(el: PbElement, needed: number) {
-    const w = Math.max(el.width, 1) + PAD * 2
-    const h = Math.max(el.height, 1) + PAD * 2
+    const pad = this.padFor(el)
+    const w = Math.max(el.width, 1) + pad * 2
+    const h = Math.max(el.height, 1) + pad * 2
     let scale = pickCacheScale(needed)
     const maxSide = Math.max(w, h)
     if (maxSide * scale > MAX_CANVAS_DIM) scale = MAX_CANVAS_DIM / maxSide
@@ -328,8 +348,9 @@ export class Renderer {
 
   private drawElementCached(ctx: CanvasRenderingContext2D, el: PbElement, viewport: Viewport, config: RenderConfig) {
     const [cx, cy] = elementCenter(el)
-    const halfW = el.width / 2 + PAD
-    const halfH = el.height / 2 + PAD
+    const pad = this.padFor(el)
+    const halfW = el.width / 2 + pad
+    const halfH = el.height / 2 + pad
     const bgKey = `${config.pattern}:${config.density}`
     const cached = this.getCacheEntry(el, viewport.zoom, config.theme, bgKey)
     ctx.save()

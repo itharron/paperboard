@@ -2,6 +2,7 @@ import rough from 'roughjs'
 import type { RoughCanvas } from 'roughjs/bin/canvas'
 import type { Options } from 'roughjs/bin/core'
 import { getStroke } from 'perfect-freehand'
+import { BRUSH_TEXTURE_MIN_PX, brushBands } from './brush'
 import { clamp, isTransparent, themeColor } from './math'
 import { getFontDesc, layoutText } from './text'
 import type { PbElement, Point, Theme } from './types'
@@ -12,6 +13,8 @@ export interface DrawInfo {
   theme: Theme
   scale: number
   getImage: (fileId: string) => HTMLImageElement | null
+  /** 强制展开毛笔毫毛纹理（导出时用：屏幕上低倍只画单带近似） */
+  texture?: boolean
 }
 
 function strokeDashFor(el: PbElement): number[] | undefined {
@@ -151,6 +154,97 @@ export function freedrawOutline(pts: Point[], widths: number[]): Point[] {
   }
   right.reverse()
   return [...left, ...right]
+}
+
+function fillPolygon(ctx: CanvasRenderingContext2D, poly: Point[]) {
+  if (poly.length < 3) return
+  ctx.beginPath()
+  ctx.moveTo(poly[0][0], poly[0][1])
+  for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1])
+  ctx.closePath()
+  ctx.fill()
+}
+
+function maxOf(values: number[]): number {
+  let m = 0
+  for (const v of values) if (v > m) m = v
+  return m
+}
+
+export interface InkPaintOptions {
+  /** 场景单位 → 设备像素的倍率（决定毫毛纹理是否展开） */
+  scale: number
+  /** 强制展开毫毛纹理（导出用） */
+  texture?: boolean
+}
+
+/**
+ * 一条自由笔痕迹的几何：静止层、墨迹层、PNG 导出共用同一份实现。
+ * - pen：按 pressures 生成闭合轮廓一次填充
+ * - brush：毫毛窄带逐根叠加（低倍时退回单带近似，避免把书写流畅度拖回去）
+ * - marker：等宽圆头线（整层 alpha 由调用方按 layer-level 方式合成）
+ */
+export function paintFreedraw(
+  ctx: CanvasRenderingContext2D,
+  el: PbElement,
+  pts: Point[],
+  widths: number[],
+  color: string,
+  opts: InkPaintOptions,
+) {
+  if (pts.length < 2) return
+  const kind = el.strokeKind ?? 'pen'
+  if (kind === 'marker') {
+    ctx.strokeStyle = color
+    ctx.lineWidth = Math.max(1, maxOf(widths))
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    drawLinear(ctx, pts)
+    ctx.stroke()
+    return
+  }
+  ctx.fillStyle = color
+  if (kind === 'brush' && (opts.texture || maxOf(widths) * opts.scale >= BRUSH_TEXTURE_MIN_PX)) {
+    for (const band of brushBands(pts, widths, el.seed, el.brushHairs, el.strokeWidth)) fillPolygon(ctx, band)
+    return
+  }
+  fillPolygon(ctx, freedrawOutline(pts, widths))
+}
+
+/**
+ * 荧光笔：整笔画在一张独立离屏层上（层内不透明），再以固定 alpha 整层合成。
+ * 一笔自重叠处只被 alpha 乘一次，所以叠色与单次覆盖完全一致。
+ */
+export function paintMarkerLayer(
+  ctx: CanvasRenderingContext2D,
+  el: PbElement,
+  pts: Point[],
+  width: number,
+  color: string,
+  alpha: number,
+  scale: number,
+) {
+  const pad = width / 2 + 3
+  const wLocal = Math.max(el.width, 1) + pad * 2
+  const hLocal = Math.max(el.height, 1) + pad * 2
+  const s = Math.max(0.05, scale)
+  const layer = document.createElement('canvas')
+  layer.width = Math.max(1, Math.ceil(wLocal * s))
+  layer.height = Math.max(1, Math.ceil(hLocal * s))
+  const lctx = layer.getContext('2d')
+  if (!lctx) return
+  lctx.setTransform(s, 0, 0, s, pad * s, pad * s)
+  lctx.fillStyle = color
+  lctx.strokeStyle = color
+  lctx.lineWidth = Math.max(1, width)
+  lctx.lineCap = 'round'
+  lctx.lineJoin = 'round'
+  drawLinear(lctx, pts)
+  lctx.stroke()
+  ctx.save()
+  ctx.globalAlpha = clamp(ctx.globalAlpha * clamp(alpha, 0, 1), 0, 1)
+  ctx.drawImage(layer, -pad, -pad, wLocal, hLocal)
+  ctx.restore()
 }
 
 /** 箭头端点的几何信息（canvas 与 SVG 共用，保证两种导出完全一致） */
@@ -313,6 +407,18 @@ export function drawElementShape(info: DrawInfo, el: PbElement) {
         break
       }
       const widths = freedrawWidths(el)
+      const kind = el.strokeKind ?? 'pen'
+      const color = themeColor(el.strokeColor, info.theme)
+      if (kind === 'marker') {
+        const w = el.strokeWidth * (widths ? maxOf(widths) : 1)
+        paintMarkerLayer(ctx, el, pts as Point[], w, color, el.markerAlpha ?? 0.3, info.scale)
+        break
+      }
+      if (kind === 'brush') {
+        const ws = pts.map((_, i) => (widths ? widths[i] : 1) * el.strokeWidth)
+        paintFreedraw(ctx, el, pts as Point[], ws, color, { scale: info.scale, texture: info.texture })
+        break
+      }
       ctx.strokeStyle = themeColor(el.strokeColor, info.theme)
       ctx.lineWidth = el.strokeWidth
       ctx.lineCap = 'round'

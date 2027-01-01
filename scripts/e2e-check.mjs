@@ -211,10 +211,16 @@ async function main() {
 
   const cx = Math.round(rectCenter0[0])
   const cy = Math.round(rectCenter0[1])
+  // 粘滞工具默认开启：上一步写完文本后工具仍是「文本」，显式切回选择再点选
+  await press('v')
+  await sleep(120)
   await click(cx, cy)
   const selectedAfterClick = await evaluate('__paperboard.snapshot().selection.length')
   check('点击选中元素（未填充图形内部也可点中）', selectedAfterClick === 1, `选中 ${selectedAfterClick} 个`)
 
+  // 与上一次点击错开时间与位置，避免被当成「双击进入编辑」
+  await mouse('mouseMoved', cx - 200, cy + 120, 0)
+  await sleep(420)
   await drag(Math.round(cx), Math.round(cy), Math.round(cx) + 60, Math.round(cy) - 40)
   const moved = JSON.parse(await evaluate('JSON.stringify(__paperboard.scene.elements[0])'))
   check('拖动元素', Math.abs(moved.x - r0.x) > 20 && Math.abs(moved.y - r0.y) > 10, `dx=${(moved.x - r0.x).toFixed(1)} dy=${(moved.y - r0.y).toFixed(1)}`)

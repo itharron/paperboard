@@ -179,18 +179,19 @@ async function main() {
   const keys = []
   for (const [k, code, vk] of [
     ['q', 'KeyQ', 81],
-    ['b', 'KeyB', 66],
+    ['g', 'KeyG', 71],
     ['k', 'KeyK', 75],
     ['f', 'KeyF', 70],
   ]) {
     await key(k, code, vk)
     keys.push(await evaluate('__paperboard.tool'))
   }
-  const toolbarCount = await evaluate('document.querySelectorAll(".toolbar .icon-btn").length')
+  // 0 是「更多工具」浮层：低频工具（套索/油漆桶/激光笔/画板）都在里面，主工具条只留 9 个常驻位
+  const toolbarCount = await evaluate('document.querySelectorAll(".toolbar .tool-btn:not(.more-btn)").length')
   check(
-    '工具栏新增套索/油漆桶入口，Q/B/K/F 快捷键可用',
-    keys[0] === 'lasso' && keys[1] === 'bucket' && keys[2] === 'laser' && keys[3] === 'frame',
-    `按键顺序 → ${keys.join(' → ')}；工具栏按钮 ${toolbarCount} 个`,
+    '低频工具（套索/油漆桶/激光笔/画板）在「更多工具 0」浮层里，Q/G/K/F 仍可用',
+    keys[0] === 'lasso' && keys[1] === 'bucket' && keys[2] === 'laser' && keys[3] === 'frame' && toolbarCount === 9,
+    `按键顺序 → ${keys.join(' → ')}；常驻工具位 ${toolbarCount} 个`,
   )
 
   /* ============================== 2. 画框容器 ============================== */

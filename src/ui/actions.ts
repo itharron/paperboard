@@ -1,4 +1,5 @@
 import type { Board, Tool } from '../engine/board'
+import { MORE_TOOLS, PINNED_TOOLS } from '../engine/toolLayout'
 
 export interface Action {
   id: string
@@ -43,19 +44,9 @@ export function buildActions(ctx: ActionContext): Action[] {
   })
 
   const actions: Action[] = [
-    tool('selection', '选择工具', 'V'),
-    tool('hand', '抓手（平移画布）', 'H'),
-    tool('rectangle', '矩形', 'R'),
-    tool('diamond', '菱形', 'D'),
-    tool('ellipse', '椭圆', 'O'),
-    tool('arrow', '箭头', 'A'),
-    tool('line', '直线', 'L'),
-    tool('freedraw', '自由笔', 'P'),
-    tool('text', '文本', 'T'),
-    tool('image', '插入图片', 'I'),
-    tool('eraser', '橡皮', 'E'),
-    tool('frame', '画板（frame）', 'F'),
-    tool('laser', '激光笔', 'K'),
+    // 工具清单与工具栏共用同一份布局表：角标键位、命令面板、帮助文档三处永远一致
+    ...PINNED_TOOLS.map((d) => tool(d.tool, d.label, `${d.key} / ${d.letter}`)),
+    ...MORE_TOOLS.map((d) => tool(d.tool, `${d.label}（更多工具 0 → ${d.key}）`, d.letter)),
 
     { id: 'undo', label: '撤销', group: '编辑', keys: 'Ctrl+Z', run: () => board.undo() },
     { id: 'redo', label: '重做', group: '编辑', keys: 'Ctrl+Shift+Z', run: () => board.redo() },
@@ -126,21 +117,11 @@ export function buildActions(ctx: ActionContext): Action[] {
 
 export const SHORTCUT_GROUPS: { title: string; items: { label: string; keys: string }[] }[] = [
   {
-    title: '工具',
+    title: '工具（数字键 = 工具栏位序）',
     items: [
-      { label: '选择', keys: 'V / 1' },
-      { label: '抓手', keys: 'H' },
-      { label: '矩形', keys: 'R' },
-      { label: '菱形', keys: 'D' },
-      { label: '椭圆', keys: 'O' },
-      { label: '箭头', keys: 'A' },
-      { label: '直线', keys: 'L' },
-      { label: '自由笔', keys: 'P' },
-      { label: '文本', keys: 'T' },
-      { label: '图片', keys: 'I' },
-      { label: '橡皮', keys: 'E' },
-      { label: '画板 Frame', keys: 'F' },
-      { label: '激光笔', keys: 'K' },
+      ...PINNED_TOOLS.map((d) => ({ label: d.label, keys: `${d.key} / ${d.letter}` })),
+      { label: '更多工具浮层（方向键 / 数字直选）', keys: '0' },
+      ...MORE_TOOLS.map((d) => ({ label: d.label, keys: `0 → ${d.key}` })),
     ],
   },
   {

@@ -68,6 +68,12 @@ async function main() {
   }
   await send('Runtime.enable')
   await send('Page.enable')
+  // 窗口被遮挡时 Chromium 会把 rAF 降频，测出来的帧耗时会失真，先置前
+  try {
+    await send('Page.bringToFront')
+  } catch {
+    /* 桌面 webview 里可能不支持 */
+  }
 
   for (let i = 0; i < 100; i++) {
     const ok = await evaluate('!!window.__paperboard && document.querySelectorAll("canvas").length > 0')

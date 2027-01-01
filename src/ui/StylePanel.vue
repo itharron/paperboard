@@ -29,7 +29,11 @@ type StyleField =
   | 'fontFamily'
   | 'textAlign'
   | 'penStrength'
+  | 'markerAlpha'
   | 'eraserSize'
+
+/** 面板的「类型键」：普通元素按 type，自由笔再按笔具细分（pen / brush / marker） */
+type StyleKey = ElementType | 'brush' | 'marker'
 
 /** 固定排列顺序：多选取并集时渲染次序也稳定 */
 const FIELD_ORDER: StyleField[] = [
@@ -46,6 +50,7 @@ const FIELD_ORDER: StyleField[] = [
   'arrowheads',
   'textAlign',
   'penStrength',
+  'markerAlpha',
   'eraserSize',
 ]
 
@@ -61,11 +66,13 @@ const SHAPE_FIELDS: StyleField[] = [
 ]
 
 /** 每种元素声明自己支持的属性集合，面板只渲染集合内的项，集合外直接不渲染 */
-const TYPE_SCHEMA: Record<ElementType, StyleField[]> = {
+const TYPE_SCHEMA: Record<string, StyleField[]> = {
   rectangle: [...SHAPE_FIELDS, 'roundness'],
   diamond: [...SHAPE_FIELDS],
   ellipse: [...SHAPE_FIELDS],
   freedraw: ['strokeColor', 'strokeWidth', 'opacity', 'penStrength'],
+  brush: ['strokeColor', 'strokeWidth', 'opacity', 'penStrength'],
+  marker: ['strokeColor', 'strokeWidth', 'markerAlpha', 'opacity'],
   line: ['strokeColor', 'strokeWidth', 'strokeStyle', 'opacity'],
   arrow: ['strokeColor', 'strokeWidth', 'strokeStyle', 'opacity', 'arrowheads'],
   text: ['fontSize', 'fontFamily', 'strokeColor', 'opacity', 'textAlign'],
@@ -73,16 +80,26 @@ const TYPE_SCHEMA: Record<ElementType, StyleField[]> = {
   frame: [],
 }
 
-/** 绘制工具对应哪种元素（未选中元素时按它预览「新元素默认样式」） */
-const TOOL_TYPE: Partial<Record<string, ElementType>> = {
+/** 绘制工具对应哪种类型（未选中元素时按它预览「新元素默认样式」） */
+const TOOL_TYPE: Partial<Record<string, StyleKey>> = {
   rectangle: 'rectangle',
   ellipse: 'ellipse',
   diamond: 'diamond',
   arrow: 'arrow',
   line: 'line',
   freedraw: 'freedraw',
+  brush: 'brush',
+  marker: 'marker',
   text: 'text',
   image: 'image',
+}
+
+/** 单个元素的类型键：自由笔按 strokeKind 细分 */
+function keyOfElement(el: { type: ElementType; strokeKind?: string }): StyleKey {
+  if (el.type !== 'freedraw') return el.type
+  if (el.strokeKind === 'brush') return 'brush'
+  if (el.strokeKind === 'marker') return 'marker'
+  return 'freedraw'
 }
 
 const STROKE_COLORS = ['#1e1e1e', '#e03131', '#2f9e44', '#1971c2', '#f08c00']
@@ -91,15 +108,24 @@ const BACKGROUND_COLORS = ['transparent', '#ffc9c9', '#b2f2bb', '#a5d8ff', '#ffe
 const style = computed<ElementStyle>(() => snap.value?.selectionStyle ?? snap.value!.style)
 const hasSelection = computed(() => snap.value?.hasSelection ?? false)
 
-const selectedTypes = computed<ElementType[]>(() => {
+const selectedTypes = computed<StyleKey[]>(() => {
   const s = snap.value
   if (!s) return []
-  const types = new Set<ElementType>()
+  const types = new Set<StyleKey>()
   for (const id of s.selection) {
     const el = boardRef.value?.scene.get(id)
-    if (el) types.add(el.type)
+    if (el) types.add(keyOfElement(el))
   }
   return [...types]
+})
+
+/** 当前上下文的主类型（选中优先，其次当前工具） */
+const kind = computed<StyleKey | null>(() => {
+  const s = snap.value
+  if (!s) return null
+  if (s.hasSelection && selectedTypes.value.length === 1) return selectedTypes.value[0]
+  if (!s.hasSelection) return TOOL_TYPE[s.tool] ?? null
+  return null
 })
 
 /** 当前上下文要显示的字段：擦除工具只给橡皮尺寸；否则按选中的元素类型（或当前工具的默认类型）取并集 */
@@ -140,6 +166,37 @@ const strokeLabel = computed(() => {
 const penStrength = computed(() => snap.value?.prefs.penStrength ?? 0)
 const eraserSize = computed(() => snap.value?.prefs.eraserSize ?? 12)
 
+/** 毛笔 / 荧光笔的笔宽是「笔具参数」（偏好），图形描边宽度是元素样式，两套不能互相污染 */
+const activeWidth = computed(() => {
+  const s = snap.value
+  if (s?.hasSelection) return style.value.strokeWidth
+  if (kind.value === 'brush') return s?.prefs.brushWidth ?? 14
+  if (kind.value === 'marker') return s?.prefs.markerWidth ?? 20
+  return style.value.strokeWidth
+})
+
+const markerAlpha = computed(() => {
+  const s = snap.value
+  if (s?.hasSelection) {
+    const el = s.selection.map((id) => boardRef.value?.scene.get(id)).find((e) => e?.strokeKind === 'marker')
+    if (el?.markerAlpha != null) return el.markerAlpha
+  }
+  return s?.prefs.markerAlpha ?? 0.3
+})
+
+function applyWidth(v: number) {
+  const k = kind.value
+  if (k === 'brush' || k === 'marker') {
+    boardRef.value?.setPenWidth(k, v)
+    return
+  }
+  apply({ strokeWidth: v }, 'strokeWidth')
+}
+
+function applyMarkerAlpha(v: number) {
+  boardRef.value?.setMarkerAlphaForSelection(v)
+}
+
 const ARROWHEADS: { value: ArrowheadStyle; label: string }[] = [
   { value: 'none', label: '无' },
   { value: 'arrow', label: '箭头' },
@@ -176,10 +233,30 @@ const FONT_SIZES = [
   { label: 'XL', value: 40 },
 ]
 
-const strokeWidths = [
-  { value: 1, label: '细' },
-  { value: 2, label: '中' },
-  { value: 4, label: '粗' },
+/** 笔宽档位：图形按描边宽度，毛笔 / 荧光笔按各自的笔具档位 */
+const widthPresets = computed(() => {
+  if (kind.value === 'brush') return [
+    { value: 9, label: '小楷' },
+    { value: 14, label: '中楷' },
+    { value: 22, label: '大斗' },
+  ]
+  if (kind.value === 'marker') return [
+    { value: 12, label: '细' },
+    { value: 20, label: '中' },
+    { value: 30, label: '宽' },
+  ]
+  return [
+    { value: 1, label: '细' },
+    { value: 2, label: '中' },
+    { value: 4, label: '粗' },
+  ]
+})
+
+/** 荧光笔的固定不透明度档位 */
+const MARKER_ALPHAS = [
+  { value: 0.2, label: '20%' },
+  { value: 0.35, label: '35%' },
+  { value: 0.5, label: '50%' },
 ]
 
 const roughnessLevels = [
@@ -318,15 +395,15 @@ const roughnessLevels = [
       </div>
     </div>
 
-    <!-- 描边宽度 -->
+    <!-- 笔宽 / 描边宽度 -->
     <div v-if="has('strokeWidth')" class="field">
-      <div class="field-label">描边宽度</div>
+      <div class="field-label">{{ kind === 'brush' ? '笔宽（毛笔）' : kind === 'marker' ? '笔宽（荧光笔）' : '描边宽度' }}</div>
       <div class="seg">
         <button
-          v-for="w in strokeWidths"
+          v-for="w in widthPresets"
           :key="w.value"
-          :class="{ 'is-active': style.strokeWidth === w.value }"
-          @click="apply({ strokeWidth: w.value }, 'strokeWidth')"
+          :class="{ 'is-active': activeWidth === w.value }"
+          @click="applyWidth(w.value)"
         >
           {{ w.label }}
         </button>
@@ -444,9 +521,26 @@ const roughnessLevels = [
       </div>
     </div>
 
+    <!-- 荧光笔整层不透明度档位 -->
+    <div v-if="has('markerAlpha')" class="field">
+      <div class="field-label"><span>整层不透明度</span><span>{{ Math.round(markerAlpha * 100) }}%</span></div>
+      <div class="seg">
+        <button
+          v-for="a in MARKER_ALPHAS"
+          :key="a.value"
+          :class="{ 'is-active': Math.abs(markerAlpha - a.value) < 0.01 }"
+          @click="applyMarkerAlpha(a.value)"
+        >
+          {{ a.label }}
+        </button>
+      </div>
+    </div>
+
     <!-- 笔锋强度 -->
     <div v-if="has('penStrength')" class="field">
-      <div class="field-label"><span>笔锋强度</span><span>{{ penStrength }}</span></div>
+      <div class="field-label">
+        <span>{{ kind === 'brush' ? '铺毫强度' : '笔锋强度' }}</span><span>{{ penStrength }}</span>
+      </div>
       <div class="slider-row">
         <input
           type="range"

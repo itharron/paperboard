@@ -1,6 +1,7 @@
 import rough from 'roughjs'
 import type { Options } from 'roughjs/bin/core'
 import { elementCenter, getElementBounds, mergeBounds, themeColor, isTransparent, clamp } from './math'
+import { brushBands } from './brush'
 import { arrowheadGeometry, deviceStrokeOutline, drawElementShape, freedrawOutline, freedrawWidths } from './shape'
 import { getFontDesc, layoutText } from './text'
 import type { BinaryFileData, PbElement, Theme } from './types'
@@ -93,7 +94,7 @@ export async function renderToCanvas(input: ExportInput): Promise<HTMLCanvasElem
     ctx.translate(cx, cy)
     if (el.angle) ctx.rotate(el.angle)
     ctx.translate(-el.width / 2, -el.height / 2)
-    drawElementShape({ canvas, ctx, theme: input.theme, scale, getImage }, el)
+    drawElementShape({ canvas, ctx, theme: input.theme, scale, getImage, texture: true }, el)
     ctx.restore()
   }
 
@@ -317,6 +318,44 @@ export function buildSVG(input: ExportInput): string {
           break
         }
         const widths = freedrawWidths(el)
+        const kind = el.strokeKind ?? 'pen'
+        const color = themeColor(el.strokeColor, input.theme)
+        if (kind === 'marker') {
+          // 荧光笔：整层 alpha（同一 path 只填一次 + 组内 opacity），自重叠不叠色
+          let maxCoef = 1
+          if (widths) for (const v of widths) if (v > maxCoef) maxCoef = v
+          const w = maxCoef * el.strokeWidth
+          const path = svgElement('path')
+          let d = `M${el.points[0][0]},${el.points[0][1]}`
+          for (let i = 1; i < el.points.length; i++) {
+            const prev = el.points[i - 1]
+            const cur = el.points[i]
+            d += ` Q${prev[0]},${prev[1]} ${(prev[0] + cur[0]) / 2},${(prev[1] + cur[1]) / 2}`
+          }
+          const last = el.points[el.points.length - 1]
+          d += ` L${last[0]},${last[1]}`
+          path.setAttribute('d', d)
+          path.setAttribute('fill', 'none')
+          path.setAttribute('stroke', color)
+          path.setAttribute('stroke-width', String(w))
+          path.setAttribute('stroke-linecap', 'round')
+          path.setAttribute('stroke-linejoin', 'round')
+          path.setAttribute('opacity', String(clamp(el.markerAlpha ?? 0.3, 0, 1)))
+          g.appendChild(path)
+          break
+        }
+        if (kind === 'brush') {
+          // 毛笔：导出时一律展开毫毛束（与屏幕高倍一致）
+          const ws = el.points.map((_, i) => (widths ? widths[i] : 1) * el.strokeWidth)
+          for (const band of brushBands(el.points as [number, number][], ws, el.seed, el.brushHairs, el.strokeWidth)) {
+            const path = svgElement('path')
+            path.setAttribute('d', `M${band.map((p) => `${p[0]},${p[1]}`).join(' L')} Z`)
+            path.setAttribute('fill', color)
+            path.setAttribute('stroke', 'none')
+            g.appendChild(path)
+          }
+          break
+        }
         if (widths) {
           // 笔锋：每点宽度不同的闭合轮廓，与屏幕 / PNG 完全一致
           const poly = freedrawOutline(

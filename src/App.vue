@@ -75,6 +75,10 @@ const hint = computed(() => {
       return '拖拽绘制 · 单击可连续折线 · Enter 完成 · Esc 取消'
     case 'freedraw':
       return '按住拖拽自由绘制，手绘抖动固定于元素 seed'
+    case 'brush':
+      return '毛笔：慢则铺毫、快则收锋，转折顿笔，压力不足处出飞白（抬笔后一次性成型）'
+    case 'marker':
+      return '荧光笔：低透明度宽笔，一笔画在独立层上整层合成，自重叠不叠色'
     case 'text':
       return '点击画布输入文字 · Ctrl+Enter 或 Esc 结束'
     case 'eraser':

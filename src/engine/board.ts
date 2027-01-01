@@ -77,6 +77,8 @@ import {
   type SnapshotMeta,
 } from './storage'
 import { TextEditor } from './textEditor'
+import { createBrushState, hash01, stepBrush, type BrushState } from './brush'
+import { pinnedToolAt } from './toolLayout'
 import { createBuiltinLibrary, parseLibraryFile, serializeLibrary, type LibraryItem } from './library'
 import { naturalTextWidth } from './text'
 import {
@@ -110,6 +112,8 @@ export type Tool =
   | 'arrow'
   | 'line'
   | 'freedraw'
+  | 'brush'
+  | 'marker'
   | 'text'
   | 'eraser'
   | 'laser'
@@ -214,6 +218,8 @@ const ALL_TOOLS = new Set<string>([
   'arrow',
   'line',
   'freedraw',
+  'brush',
+  'marker',
   'text',
   'eraser',
   'laser',
@@ -267,6 +273,8 @@ export class Board {
   private rawSnapLines: SnapLine[] = []
   /** 自由笔速度/方向状态 */
   private penState: { lastT: number; lastSpeed: number; lastP: number; lastAngle: number } | null = null
+  /** 毛笔包络状态（笔宽三次样条 + 速度/曲率平滑），只在书写期间存在 */
+  private brushState: BrushState | null = null
   /** 本次书写是否已经吃到 pointerrawupdate 原始采样（吃到就不再重复处理合并后的 pointermove） */
   private rawSampleSeen = false
 
@@ -817,6 +825,56 @@ export class Board {
 
   setPenStrength(v: number) {
     this.setPrefs({ penStrength: Math.round(clamp(v, 0, 100)) })
+  }
+
+  /** 毛笔笔宽（场景单位） */
+  setBrushWidth(v: number) {
+    this.setPrefs({ brushWidth: Math.round(clamp(v, 2, 64)) })
+  }
+
+  /** 荧光笔笔宽（场景单位） */
+  setMarkerWidth(v: number) {
+    this.setPrefs({ markerWidth: Math.round(clamp(v, 4, 64)) })
+  }
+
+  /** 荧光笔整层不透明度档位 */
+  setMarkerAlpha(v: number) {
+    this.setPrefs({ markerAlpha: Math.round(clamp(v, 0.05, 0.9) * 100) / 100 })
+  }
+
+  /** 笔具笔宽：有同种笔具的选中元素就改元素（可撤销），否则只改笔具参数 */
+  setPenWidth(kind: 'brush' | 'marker', v: number) {
+    const width = Math.round(clamp(v, 2, 64))
+    const targets = this.getSelected().filter((el) => (el.strokeKind ?? 'pen') === kind)
+    if (targets.length) {
+      this.setStyle({ strokeWidth: width }, `${kind}Width`)
+      return
+    }
+    if (kind === 'brush') this.setBrushWidth(width)
+    else this.setMarkerWidth(width)
+  }
+
+  /** 荧光笔不透明度：改选中的荧光笔（可撤销），没有选中就只改笔具参数 */
+  setMarkerAlphaForSelection(v: number) {
+    const alpha = Math.round(clamp(v, 0.05, 0.9) * 100) / 100
+    const targets = this.getSelected().filter((el) => el.strokeKind === 'marker')
+    if (!targets.length) {
+      this.setMarkerAlpha(alpha)
+      return
+    }
+    const ids = targets.map((el) => el.id)
+    this.change(
+      '荧光笔不透明度',
+      ids,
+      () => {
+        for (const el of this.getSelected()) {
+          if (el.strokeKind !== 'marker') continue
+          el.markerAlpha = alpha
+          el.versionNonce = newVersionNonce()
+        }
+      },
+      'markerAlpha',
+    )
   }
 
   setEraserSize(v: number) {
@@ -1644,6 +1702,8 @@ export class Board {
         this.startLinearCreation(sceneX, sceneY)
         break
       case 'freedraw':
+      case 'brush':
+      case 'marker':
         this.startFreedraw(sceneX, sceneY, e)
         break
       case 'text':
@@ -1822,17 +1882,26 @@ export class Board {
   }
 
   private startFreedraw(sceneX: number, sceneY: number, e: PointerEvent) {
-    const el = newFreedrawElement({ ...this.style }, [sceneX, sceneY])
+    const kind = this.tool === 'brush' ? 'brush' : this.tool === 'marker' ? 'marker' : 'pen'
+    const style = { ...this.style }
+    // 笔具笔宽独立于图形描边宽度（荧光笔不能继承 2px 的描边）
+    if (kind === 'brush') style.strokeWidth = clamp(this.prefs.brushWidth, 2, 64)
+    if (kind === 'marker') style.strokeWidth = clamp(this.prefs.markerWidth, 4, 64)
+    const el = newFreedrawElement(style, [sceneX, sceneY], kind)
+    if (kind === 'brush') el.brushHairs = 8 + Math.round(hash01(el.seed * 0.37 + 5.7) * 16)
+    if (kind === 'marker') el.markerAlpha = clamp(this.prefs.markerAlpha, 0.05, 0.9)
     const real = this.realPressure(e)
     const startP = real ?? 0.7
-    el.pressures = [this.prefs.penStrength > 0 ? PEN_TAPER[0] : 1]
+    // 毛笔起笔藏锋：宽度从 0 起步，第一个采样点只留极小一截
+    el.pressures = [this.prefs.penStrength > 0 ? (kind === 'brush' ? 0.05 : PEN_TAPER[0]) : 1]
     el.simulatePressure = real == null
     this.penState = { lastT: performance.now(), lastSpeed: 0, lastP: startP, lastAngle: NaN }
+    this.brushState = kind === 'brush' ? createBrushState() : null
     this.rawSampleSeen = false
     this.interaction = { kind: 'create', element: el, start: [sceneX, sceneY], style: { ...this.style } }
     this.selectionRevealed = false
     this.animatedIds = new Set([el.id])
-    this.beginIx('自由绘制', [el.id])
+    this.beginIx(kind === 'brush' ? '毛笔' : kind === 'marker' ? '荧光笔' : '自由绘制', [el.id])
     this.scene.add(el)
     this.setSelection([el.id])
     // 书写期走墨迹层：不建离屏缓存、不重算整条轮廓
@@ -2111,11 +2180,30 @@ export class Board {
     const state = this.penState ?? { lastT: stamp - 16, lastSpeed: 0, lastP: 0.7, lastAngle: Number.NaN }
     const dt = Math.max(0.5, stamp - state.lastT)
     const angle = Math.atan2(dy, dx)
-    const { factor, p } = this.penFactor(sceneDist, dt, this.realPressure(e), state.lastP, angle)
-    // 起笔渐细：直接写进 pressures，墨迹层与最终静止层用的是同一批宽度，抬笔前后不会跳变
-    const tapered = this.prefs.penStrength > 0 && pts.length < PEN_TAPER.length ? factor * PEN_TAPER[pts.length] : factor
+    const realP = this.realPressure(e)
+    const kind = el.strokeKind ?? 'pen'
+    let tapered: number
+    if (kind === 'brush' && this.brushState) {
+      // 毛笔：速度 + 方向变化率双通道 → 三次样条笔宽包络（含起笔藏锋）
+      tapered = stepBrush(this.brushState, {
+        dist: sceneDist,
+        dt,
+        angle,
+        pressure: realP,
+        strength: clamp(this.prefs.penStrength, 0, 100) / 100,
+        hideLength: el.strokeWidth * 0.9 + 1.2,
+      })
+    } else if (kind === 'marker') {
+      // 荧光笔：等宽；整层 alpha 由墨迹层 / 离屏层负责
+      tapered = 1
+    } else {
+      const { factor, p } = this.penFactor(sceneDist, dt, realP, state.lastP, angle)
+      // 起笔渐细：直接写进 pressures，墨迹层与最终静止层用的是同一批宽度，抬笔前后不会跳变
+      tapered = this.prefs.penStrength > 0 && pts.length < PEN_TAPER.length ? factor * PEN_TAPER[pts.length] : factor
+      state.lastP = p
+    }
     appendFreedrawPoint(el, [sceneX, sceneY], tapered)
-    this.penState = { lastT: stamp, lastSpeed: sceneDist / dt, lastP: p, lastAngle: angle }
+    this.penState = { lastT: stamp, lastSpeed: sceneDist / dt, lastP: state.lastP, lastAngle: angle }
     this.renderer.inkTip = this.predictTip(sceneDist * this.viewport.zoom, dt, angle)
     el.versionNonce = newVersionNonce()
     this.scene.touch()
@@ -2472,13 +2560,55 @@ export class Board {
     return { factor: 1 + (base - 1) * strength, p, angle }
   }
 
-  /** 收笔渐细（起笔那三点在采样时已按同一条曲线写入，抬笔前后不会跳变） */
+  /** 收笔：普通笔渐细（起笔那三点在采样时已按同一条曲线写入）；毛笔沿速度方向出锋 */
   private taperFreedraw(el: PbElement) {
+    const kind = el.strokeKind ?? 'pen'
+    if (kind === 'marker') {
+      this.brushState = null
+      return
+    }
+    if (kind === 'brush') {
+      this.brushExit(el)
+      this.brushState = null
+      return
+    }
     if (this.prefs.penStrength <= 0) return
     const p = el.pressures
     if (!p || p.length !== el.points.length || p.length < 4) return
     for (let i = 0; i < PEN_TAPER.length; i++) {
       p[p.length - 1 - i] *= PEN_TAPER[i]
+    }
+  }
+
+  /**
+   * 毛笔收笔出锋：沿最后一段方向按抬笔速度往外延伸一小截，宽度渐尖到 0。
+   * 延伸点同样走 appendFreedrawPoint，包围盒与 pressures 长度自动一致。
+   */
+  private brushExit(el: PbElement) {
+    const st = this.brushState
+    const pts = el.points
+    const n = pts.length
+    if (!st || n < 2 || this.prefs.penStrength <= 0) return
+    const p = el.pressures
+    if (!p || p.length !== n) return
+    const last = pts[n - 1]
+    const prev = pts[n - 2]
+    let dx = last[0] - prev[0]
+    let dy = last[1] - prev[1]
+    const seg = Math.hypot(dx, dy)
+    if (seg < 1e-6) return
+    dx /= seg
+    dy /= seg
+    // 出锋长度跟抬笔速度走：越快越尖越长，但不超过一个笔宽
+    const len = clamp(st.speed * 26, 1.5, Math.max(2, el.strokeWidth * 1.1))
+    const tip = p[n - 1]
+    const decay = [0.55, 0.26, 0.07]
+    let cx = el.x + last[0]
+    let cy = el.y + last[1]
+    for (let i = 0; i < decay.length; i++) {
+      cx += (dx * len) / decay.length
+      cy += (dy * len) / decay.length
+      appendFreedrawPoint(el, [cx, cy], tip * decay[i])
     }
   }
 
@@ -3045,6 +3175,16 @@ export class Board {
       return
     }
 
+    // 数字键 1–9：常驻工具栏位（角标写的就是这个键）；0 由工具栏接管（更多工具浮层）
+    if (!e.shiftKey && /^Digit[1-9]$/.test(e.code)) {
+      const picked = pinnedToolAt(Number(e.code.slice(-1)))
+      if (picked) {
+        e.preventDefault()
+        this.activateTool(picked)
+        return
+      }
+    }
+
     switch (lower) {
       case 'v':
         this.activateTool('selection')
@@ -3070,6 +3210,15 @@ export class Board {
       case 'p':
         this.activateTool('freedraw')
         return
+      case 'b':
+        this.activateTool('brush')
+        return
+      case 'm':
+        this.activateTool('marker')
+        return
+      case 'g':
+        this.activateTool('bucket')
+        return
       case 't':
         this.activateTool('text')
         return
@@ -3084,9 +3233,6 @@ export class Board {
         return
       case 'q':
         this.activateTool('lasso')
-        return
-      case 'b':
-        this.activateTool('bucket')
         return
       case 'i':
         void this.pickAndInsertImage()
