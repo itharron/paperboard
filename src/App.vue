@@ -213,10 +213,9 @@ onMounted(async () => {
 
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('hashchange', onHashChange)
-  // 开发模式下把引擎实例挂到 window，方便调试与自动化自检
-  if (import.meta.env.DEV) {
-    ;(window as unknown as Record<string, unknown>).__paperboard = board
-  }
+  // 把引擎实例挂到 window，方便调试与自动化自检（打包产物里同样保留：
+  // scripts/*.mjs 通过 CDP 驱动安装版做性能与回归实测，依赖这个句柄）
+  ;(window as unknown as Record<string, unknown>).__paperboard = board
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') void board.flushAutosave()
   })
